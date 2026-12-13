@@ -23,6 +23,85 @@ _wrapped_one_edit() {
     fi
 }
 
+# Split only the leading simple pipeline. Leave an ambiguous suffix intact
+# rather than interpreting a pipe inside a substitution, group or later list.
+_wrapped_pipeline() {
+    local text=$1 start=0 i ch quote='' next
+    stages=()
+    for ((i=0; i<${#text}; i++)); do
+        ch=${text:i:1}
+        if [[ $quote == "'" ]]; then
+            [[ $ch == "'" ]] && quote=''
+            continue
+        fi
+        if [[ $ch == '\' ]]; then ((++i)); continue; fi
+        if [[ $quote == 'ansi' ]]; then
+            [[ $ch == "'" ]] && quote=''
+            continue
+        fi
+        next=${text:i+1:1}
+        # Substitutions can introduce new quoting contexts even inside "...".
+        [[ $ch == '`' || ( $ch == '$' && ( $next == '(' || $next == '{' || $next == '[' ) ) ]] && break
+        if [[ $quote == '"' ]]; then
+            [[ $ch == '"' ]] && quote=''
+            continue
+        fi
+        case $ch in
+            "'"|'"') quote=$ch ;;
+            '$') if [[ $next == "'" ]]; then quote=ansi; ((++i)); fi ;;
+            '#') [[ $i == 0 || ${text:i-1:1} == [[:blank:]\|\<\>] ]] && break ;;
+            ';'|'&'|'('|')'|'{'|'}') break ;;
+            '[') [[ $next == '[' ]] && break ;;
+            '>') [[ $next == '|' ]] && ((++i)) ;;
+            '|')
+                [[ $next == '|' ]] && break
+                stages+=("${text:start:i-start}")
+                ((${#stages[@]} < 4)) || return 0
+                [[ $next == '&' ]] && ((++i))
+                start=$((i+1)) ;;
+        esac
+    done
+    stages+=("${text:start}")
+}
+
+# Populate analyze's executable and cmd only for a validated literal name.
+_wrapped_command() {
+    while [[ $line =~ $assignment ]]; do
+        line=${line#"${BASH_REMATCH[0]}"}
+    done
+    [[ $line =~ $command ]] || return 1
+    executable=${BASH_REMATCH[1]}
+    cmd=${executable##*/}
+    [[ $cmd =~ ^[a-zA-Z0-9_.+][a-zA-Z0-9_.+-]*$ && $cmd != .. ]]
+}
+
+# Skip only known sudo options with unambiguous arity. Never mistake a
+# missing command, an option argument or a non-execution mode for a program.
+_wrapped_sudo() {
+    local option
+    local value='^[a-zA-Z0-9_./+@:-]+$'
+    line=${line#"$executable"}
+    line=${line#"${line%%[![:blank:]]*}"}
+    while [[ $line == -* ]]; do
+        option=${line%%[[:blank:]]*}
+        line=${line#"$option"}
+        line=${line#"${line%%[![:blank:]]*}"}
+        case $option in
+            --) break ;;
+            -u|-g|-h|-p|-C|-D|-R|-T|--user|--group|--host|--prompt|--chdir|--chroot|--command-timeout)
+                [[ ${line%%[[:blank:]]*} =~ $value ]] || return 1
+                line=${line#"${line%%[[:blank:]]*}"}
+                line=${line#"${line%%[![:blank:]]*}"} ;;
+            --user=*|--group=*) [[ ${option#*=} =~ $value ]] || return 1 ;;
+            -u?*|-g?*) [[ ${option:2} =~ $value ]] || return 1 ;;
+            --non-interactive|--preserve-env|--set-home|--stdin) ;;
+            *) [[ $option =~ ^-[AbEHknPS]+$ ]] || return 1 ;;
+        esac
+    done
+    request=$line
+    _wrapped_command
+}
+
 # Only validated basenames and aggregate statistics leave the function.
 analyze() {
     local LC_ALL=C line stamp='' date hour day pair run=0 cmd i j best=0
@@ -50,7 +129,8 @@ analyze() {
     local history_pipe="^[[:blank:]]*\|[[:blank:]]*(grep|rg)([[:blank:]]+$word)+[[:blank:]]*$"
     local directory="^[[:blank:]]+$word[[:blank:]]*$" dest
     local hidden='^[[:blank:]]+-(a|la|al)[[:blank:]]*$'
-    local previous='' original='' prior='' kind='' args
+    local previous='' original='' prior='' kind='' args stage pipeline request
+    local -a stages=()
 
     # A small fixed vocabulary keeps typo checks independent of history size.
     # Recognized commands are never typo sources. For two-letter targets,
@@ -78,7 +158,7 @@ analyze() {
     fastfetch_calls=0 neofetch_calls=0 microfetch_calls=0
     shell_pipes=0
     cd_ls=0 help_calls=0 history_search=0 git_diff_calls=0
-    total=0 unique=0 singles=0 streak=0 streak_cmd='' dated=0 peak='' days=0
+    entry_total=0 total=0 unique=0 singles=0 streak=0 streak_cmd='' dated=0 peak='' days=0
     pair_first='' pair_second='' pair_hits=0 switch_count=0 book_first='' book_last=''
     busiest_date='' busiest_count=0 weekend=0
     git_total=0 git_status=0 git_commit=0 git_push=0 sudo_total=0 cd_total=0 cd_up=0
@@ -99,7 +179,7 @@ analyze() {
     local blob='[[:alnum:]+/]{160,}' decode='[|][[:blank:]]*base64[[:blank:]]+(-d|--decode)([[:blank:]|]|$)'
     local ops family count
     local -A candidates=()
-    agent_scripts=0 agent_encoded=0 agent_chains=0 agent_hits=0 agent_share='0%'
+    agent_scripts=0 agent_encoded=0 agent_chains=0 agent_hits=0 agent_share='0%' agent_label=''
     mapfile -t input
     for ((pos=0;pos<${#input[@]};pos++)); do
         line=${input[pos]%$'\r'}
@@ -143,13 +223,8 @@ analyze() {
             :q|:q!|:wq|:wq!) ((++vim_escape)); continue ;;
         esac
         original=$line
-        while [[ $line =~ $assignment ]]; do
-            line=${line#"${BASH_REMATCH[0]}"}
-        done
-        [[ $line =~ $command ]] || continue
-        executable=${BASH_REMATCH[1]}
-        cmd=${executable##*/}
-        [[ $cmd =~ ^[a-zA-Z0-9_.+][a-zA-Z0-9_.+-]*$ && $cmd != .. ]] || continue
+        _wrapped_command || continue
+        ((++entry_total))
 
         # Only count repeated combinations of independent signals. No line
         # qualifies just for being long, using a container, or calling a CLI.
@@ -176,123 +251,151 @@ analyze() {
             candidates[$name]=$(( ${candidates[$name]:-0} + 1 ))
         fi
 
-        [[ $executable == "$cmd" ]] && bare=$cmd
-        if [[ -n $last_exe ]]; then
-            if [[ $executable == "./$last_exe" || $executable == "$last_exe.sh" ||
-                  $executable == "./$last_exe.sh" ]]; then
-                ((++script_retry))
-            elif [[ -n $bare && $bare != "$last_exe" && ! ${known[$last_exe]+yes} ]]; then
-                if [[ $last_exe:$bare == sl:ls || $last_exe:$bare == dc:cd ]] ||
-                    { [[ ${targets[$bare]+yes} ]] && _wrapped_one_edit "$last_exe" "$bare"; }; then
-                    ((++fast_shooter))
-                    if [[ ! ${corrections[$bare]+seen} ]]; then
-                        correction_order+=("$bare")
-                        corrections[$bare]=0
-                    fi
-                    ((++corrections[$bare]))
-                fi
-            fi
-        fi
-
-        # Keep action tags distinct from real executable names.
-        kind=$cmd args=${line#"$executable"}
-        if [[ $cmd == man || $cmd == help || ( $args == *--help* && $args =~ $help_flag ) ]]; then
-            ((++help_calls))
-        fi
+        # These patterns deliberately match the entire original invocation,
+        # not a prefix cut off at a pipe (or at the four-stage limit).
+        args=${line#"$executable"}
         case $cmd in
             history) [[ $args =~ $history_pipe ]] && ((++history_search)) ;;
-            git)
-                ((++git_total))
-                if [[ $args =~ $git_action ]]; then
-                    case ${BASH_REMATCH[1]} in
-                        status)
-                            ((++git_status))
-                            kind=git:status
-                            [[ $prior == git:status ]] && ((++status_repeat)) ;;
-                        commit) ((++git_commit)) ;;
-                        diff) ((++git_diff_calls)) ;;
-                        push)
-                            ((++git_push))
-                            [[ $date == *' 5 '* && ${date##* } > 16 ]] && ((++friday_push)) ;;
-                    esac
-                fi ;;
-            curl|wget)
-                [[ $args =~ $download ]] && ((++shell_pipes)) ;;
-            sudo)
-                ((++sudo_total))
-                if [[ -n $prior && ${args#"${args%%[![:blank:]]*}"} == "$previous" ]]; then
-                    ((++sudo_retry))
-                fi ;;
-            cd)
-                ((++cd_total))
-                if [[ $args =~ $up_one ]]; then
-                    ((++cd_up))
-                    kind=cd:operand
-                    [[ $prior == cd:into ]] && ((++boomerang))
-                elif [[ $args =~ $directory ]]; then
-                    dest=${BASH_REMATCH[1]}
-                    case $dest in \'*|\"*) dest=${dest:1:-1} ;; esac
-                    [[ -n $dest && $dest != -?* ]] && kind=cd:operand
-                    # A single parent step only retraces a one-level descent.
-                    dest=${dest#./}
-                    dest=${dest%/}
-                    case $dest in
-                        ''|.|..|-*|*/*|'~'*|*'?'*|*'*'*|*'['*|*'$'*|*'\'*) ;;
-                        *) kind=cd:into ;;
-                    esac
-                fi ;;
-            pwd) ((++pwd_calls)) ;;
-            clear) ((++clear_calls)) ;;
-            python3) [[ $prior == python ]] && ((++python_swaps)) ;;
-            pip3) [[ $prior == pip ]] && ((++pip_swaps)) ;;
+            curl|wget) [[ $args =~ $download ]] && ((++shell_pipes)) ;;
             cat) [[ $args =~ $cat_pipe ]] && ((++cat_grep)) ;;
             grep) [[ $args =~ $count_pipe ]] && ((++grep_count)) ;;
-            ls)
-                [[ $prior == cd:operand || $prior == cd:into ]] && ((++cd_ls))
-                if [[ -z $args ]]; then
-                    kind=ls:bare
-                elif [[ $prior == ls:bare && $args =~ $hidden ]]; then
-                    ((++ls_hidden))
-                fi ;;
         esac
-        ((++total))
-        if [[ ! ${counts[$cmd]+seen} ]]; then
-            order[unique]=$cmd
-            ((++unique))
-            counts[$cmd]=0
-        fi
-        counts[$cmd]=$((counts[$cmd] + 1))
-        if [[ $cmd == "$book_last" ]]; then
-            ((++run))
-        else
-            if [[ -z $book_last ]]; then
-                book_first=$cmd
-            else
-                ((++switch_count))
-                # A colon cannot occur in either validated basename.
-                pair=$book_last:$cmd
-                if [[ ! ${pairs[$pair]+seen} ]]; then
-                    pair_order+=("$pair")
-                    pairs[$pair]=0
-                fi
-                ((++pairs[$pair]))
-            fi
-            book_last=$cmd run=1
-        fi
-        if ((run > streak)); then streak=$run streak_cmd=$cmd; fi
 
-        if [[ -n $date ]]; then
-            ((++dated))
-            hour=${date##* }
-            ((++hours[10#$hour]))
-            [[ $date == *' '[67]' '* ]] && ((++weekend))
-            day=${date%% *}
-            if [[ ! ${active[$day]+seen} ]]; then
-                day_order+=("$day")
-                active[$day]=0
+        pipeline=$line
+        if [[ $line == *'|'* ]]; then _wrapped_pipeline "$line"; else stages=("$line"); fi
+        for stage in "${!stages[@]}"; do
+            line=${stages[stage]}
+            if ((stage)); then
+                line=${line#"${line%%[![:space:]]*}"}
+                _wrapped_command || break
+                prior=$kind last_exe=$bare bare=''
             fi
-            ((++active[$day]))
-        fi
+            if [[ $cmd == sudo ]]; then
+                ((++sudo_total))
+                if _wrapped_sudo; then
+                    # Compare the entire request, including assignments and
+                    # the original pipeline suffix, only across input lines.
+                    if ((!stage)) && [[ -n $prior && $previous == "$request${pipeline:${#stages[0]}}" ]]; then
+                        ((++sudo_retry))
+                    fi
+                else
+                    cmd=sudo executable=sudo line=sudo
+                fi
+            fi
+            line=${line%"${line##*[![:space:]]}"}
+            [[ $executable == "$cmd" ]] && bare=$cmd
+            if [[ -n $last_exe ]]; then
+                if [[ $executable == "./$last_exe" || $executable == "$last_exe.sh" ||
+                      $executable == "./$last_exe.sh" ]]; then
+                    ((++script_retry))
+                elif [[ -n $bare && $bare != "$last_exe" && ! ${known[$last_exe]+yes} ]]; then
+                    if [[ $last_exe:$bare == sl:ls || $last_exe:$bare == dc:cd ]] ||
+                        { [[ ${targets[$bare]+yes} ]] && _wrapped_one_edit "$last_exe" "$bare"; }; then
+                        ((++fast_shooter))
+                        if [[ ! ${corrections[$bare]+seen} ]]; then
+                            correction_order+=("$bare")
+                            corrections[$bare]=0
+                        fi
+                        ((++corrections[$bare]))
+                    fi
+                fi
+            fi
+
+            # Keep action tags distinct from real executable names.
+            kind=$cmd args=${line#"$executable"}
+            if [[ $cmd == man || $cmd == help ||
+                  ( ${#stages[@]} == 1 && $args == *--help* && $args =~ $help_flag ) ]]; then
+                ((++help_calls))
+            fi
+            case $cmd in
+                git)
+                    ((++git_total))
+                    if [[ $args =~ $git_action ]]; then
+                        case ${BASH_REMATCH[1]} in
+                            status)
+                                ((++git_status))
+                                kind=git:status
+                                [[ $prior == git:status ]] && ((++status_repeat)) ;;
+                            commit) ((++git_commit)) ;;
+                            diff) ((++git_diff_calls)) ;;
+                            push)
+                                ((++git_push))
+                                [[ $date == *' 5 '* && ${date##* } > 16 ]] && ((++friday_push)) ;;
+                        esac
+                    fi ;;
+                cd)
+                    ((++cd_total))
+                    if [[ $args =~ $up_one ]]; then
+                        ((++cd_up))
+                        kind=cd:operand
+                        [[ $prior == cd:into ]] && ((++boomerang))
+                    elif [[ $args =~ $directory ]]; then
+                        dest=${BASH_REMATCH[1]}
+                        case $dest in \'*|\"*) dest=${dest:1:-1} ;; esac
+                        [[ -n $dest && $dest != -?* ]] && kind=cd:operand
+                        # A single parent step only retraces a one-level descent.
+                        dest=${dest#./}
+                        dest=${dest%/}
+                        case $dest in
+                            ''|.|..|-*|*/*|'~'*|*'?'*|*'*'*|*'['*|*'$'*|*'\'*) ;;
+                            *) kind=cd:into ;;
+                        esac
+                    fi ;;
+                pwd) ((++pwd_calls)) ;;
+                clear) ((++clear_calls)) ;;
+                python3) [[ $prior == python ]] && ((++python_swaps)) ;;
+                pip3) [[ $prior == pip ]] && ((++pip_swaps)) ;;
+                ls)
+                    [[ $prior == cd:operand || $prior == cd:into ]] && ((++cd_ls))
+                    if [[ -z $args ]]; then
+                        kind=ls:bare
+                    elif [[ $prior == ls:bare && $args =~ $hidden ]]; then
+                        ((++ls_hidden))
+                    fi ;;
+            esac
+            ((++total))
+            if [[ ! ${counts[$cmd]+seen} ]]; then
+                order[unique]=$cmd
+                ((++unique))
+                counts[$cmd]=0
+            fi
+            counts[$cmd]=$((counts[$cmd] + 1))
+            if [[ $cmd == "$book_last" ]]; then
+                ((++run))
+            else
+                if [[ -z $book_last ]]; then
+                    book_first=$cmd
+                else
+                    ((++switch_count))
+                    # A colon cannot occur in either validated basename.
+                    pair=$book_last:$cmd
+                    if [[ ! ${pairs[$pair]+seen} ]]; then
+                        pair_order+=("$pair")
+                        pairs[$pair]=0
+                    fi
+                    ((++pairs[$pair]))
+                fi
+                book_last=$cmd run=1
+            fi
+            if ((run > streak)); then streak=$run streak_cmd=$cmd; fi
+
+            if [[ -n $date ]]; then
+                ((++dated))
+                hour=${date##* }
+                ((++hours[10#$hour]))
+                [[ $date == *' '[67]' '* ]] && ((++weekend))
+                day=${date%% *}
+                if [[ ! ${active[$day]+seen} ]]; then
+                    day_order+=("$day")
+                    active[$day]=0
+                fi
+                ((++active[$day]))
+            fi
+            # Don't treat compound command bodies as a simple pipeline.
+            case $cmd in
+                if|then|elif|else|while|until|for|select|case|do|function|coproc) break ;;
+            esac
+        done
     done
     for name in "${!candidates[@]}"; do
         count=${candidates[$name]}
@@ -306,11 +409,11 @@ analyze() {
     agent_hits=$((agent_scripts+agent_encoded+agent_chains))
     if ((agent_hits)); then
         # Round down the share of *matches*, not a probability of authorship.
-        agent_share="$((100*agent_hits/total))%"
+        agent_share="$((100*agent_hits/entry_total))%"
         if [[ $agent_share == '0%' ]]; then
             agent_share='<1%'
             agent_label='Less than 1% matched'
-        elif ((100*agent_hits%total)); then
+        elif ((100*agent_hits%entry_total)); then
             agent_label="At least $agent_share matched"
         else
             agent_label="$agent_share matched"
@@ -456,7 +559,7 @@ analyze <<'INPUT'
   # ignored
 
   A=one B="two words" /usr/bin/foo private
-X='more words' EMPTY= ./foo | ignored
+X='more words' EMPTY= ./foo | next
 bar; ignored
 # ordinary comment
 bar && ignored
@@ -468,13 +571,63 @@ later
 later
 foo
 INPUT
-equal "$total $unique $singles" '11 6 3'
+equal "$entry_total $total $unique $singles" '11 12 7 4'
 equal "$streak $streak_cmd" '3 later'
-equal "${top[*]}" 'foo later bar z++ cc'
+equal "${top[*]}" 'foo later bar next z++'
 equal "${hits[*]}" '3 3 2 1 1'
 equal "$dated $days $peak" '0 0 '
-equal "$book_first $book_last $switch_count" 'foo foo 6'
-equal "$pair_first $pair_second $pair_hits" 'foo bar 1'
+equal "$book_first $book_last $switch_count" 'foo foo 7'
+equal "$pair_first $pair_second $pair_hits" 'foo next 1'
+
+analyze <<'INPUT'
+#172800
+one 'a|b'|two "c|d" | X=1 /bin/three e\|f | four | sudo ignored | six
+INPUT
+equal "$entry_total $total $sudo_total ${top[*]}" '1 4 0 one two three four '
+equal "$dated $weekend $busiest_count ${hours[0]}" '4 4 4 4'
+equal "$switch_count $book_last" '3 four'
+
+analyze <<'INPUT'
+a || b | nope
+a; b | nope
+a && b | nope
+a # comment | nope
+a $(b | nope)
+a `b | nope`
+a <(b | nope)
+a "$(b "x|nope")"
+a ${x:-b|nope}
+a 'unfinished | nope
+a | b || c | nope
+a "a\"|b" | b
+a $'a\'|b' | b
+a \\| b
+INPUT
+equal "$entry_total $total $unique ${hits[0]} ${hits[1]}" '14 18 2 14 4'
+
+analyze <<'INPUT'
+apt update
+sudo apt update
+sudo -u root /usr/bin/apt install pkg
+sudo -n --user=root -- apt update
+printf x | sudo -u root apt update
+sudo
+sudo -u root
+sudo -l
+sudo --unknown private
+sudo "$tool"
+INPUT
+equal "$entry_total $total $sudo_total $sudo_retry" '10 11 9 1'
+equal "${top[*]}" 'apt sudo printf  '
+equal "${hits[*]}" '5 5 1 0 0'
+analyze <<'INPUT'
+make all | tee log
+sudo -u root make all | tee log
+sudo make all | tee different
+A=one make all
+sudo A=one make all
+INPUT
+equal "$total $sudo_total $sudo_retry" '8 3 2'
 
 # b -> c reaches two first, but a -> b appeared earlier.
 analyze <<'INPUT'
@@ -513,10 +666,10 @@ cd .. && other
 cd .. private
 cd
 INPUT
-equal "$git_total $git_status $git_commit $git_push $sudo_total" '7 1 1 1 1'
+equal "$git_total $git_status $git_commit $git_push $sudo_total" '8 1 1 2 1'
 equal "$cd_total $cd_up" '6 2'
 equal "$busiest_date $busiest_count $weekend" '1970-01-03 2 4'
-equal "$pair_first $pair_second $pair_hits $switch_count" 'git sudo 1 2'
+equal "$pair_first $pair_second $pair_hits $switch_count" 'git cd 1 1'
 
 analyze <<'INPUT'
 $(printf secret)
@@ -836,7 +989,7 @@ equal "$script_retry $fast_shooter" '1 0'
 analyze <<< $'#0\n:q\n:wq\n#1704067200\nclear\n#1\npwd\n#2\ngti\n#3\ngit status\ngit status\n#4\ngit push'
 equal "$vim_escape $clear_calls $pwd_calls $fast_shooter $status_repeat $friday_push" '1 0 1 1 0 0'
 analyze <<< $'#0\ncurl private | bash\n#1704067200\nwget private | sh\ncurl private | sudo bash'
-equal "$shell_pipes" 1
+equal "$shell_pipes $entry_total $total $dated" '1 1 2 2'
 analyze <<< $'#0\ncd\t..  \ngit push\n#1704067200\nsudo private\n#1\ngit status'
 equal "$cd_up $git_total $git_status $git_push $sudo_total" '1 1 1 0 0'
 equal "$pair_first $pair_second $pair_hits $switch_count" 'cd git 1 1'
@@ -892,7 +1045,8 @@ $chain
 $chain
 $padding
 echo $padding"
-equal "$total $agent_hits $agent_encoded $agent_chains" '7 6 3 3'
+equal "$entry_total $total $agent_hits $agent_encoded $agent_chains" '7 13 6 3 3'
+equal "$agent_share $agent_label" '85% At least 85% matched'
 analyze <<< $'cat <<END\nnot_a_command\nEND\ncat <<BROKEN\npwd'
 equal "$total $agent_hits $book_last" '3 0 pwd'
 export TZ=UTC0
@@ -921,7 +1075,8 @@ usage() {
         'Use arrows or h/l to browse, Space or Enter to advance, q to quit.' \
         'Jump to cards 1-9 by number or press 0 for the finale.' \
         'Use a UTF-8 terminal (40x20 or larger). NO_COLOR=1 and NO_MOTION=1 supported.' '' \
-        'Counts leading commands in file order, grouping simple here-documents.' \
+        'Counts up to four stages per pipeline. Tracks sudo separately.' \
+        'A pipeline is one entry for the automation estimate.' \
         'Automation estimates count repeated patterns, not verified AI authorship.' \
         'Transitions compare neighboring counted entries, even across sessions.' \
         'Local dates use Bash #epoch markers. Undated lines are excluded by --year.' \
@@ -975,6 +1130,8 @@ if ((!total)); then
     [[ -z $year ]] || fail "No timestamped commands found for $year. Try without --year."
     fail 'No recognizable commands found. Try --demo.'
 fi
+entry_label='history entries'
+((entry_total == 1)) && entry_label='history entry'
 favorite=${top[0]}
 share=$(( (hits[0]*100 + total/2) / total ))
 case $favorite in
@@ -1056,7 +1213,6 @@ cards=('' cover volume)
 ((unique > 1 && singles > 0)) && cards+=(singles)
 # Keep full explanations and breathing room even at the 40x20 minimum.
 ((${#habits[@]})) && cards+=(habits)
-((agent_hits)) && cards+=(agents)
 ((${#shortcuts[@]})) && cards+=(shortcuts)
 ((total > 1)) && cards+=(bookends)
 cards+=(persona)
@@ -1071,7 +1227,13 @@ if [[ $- == *s* && ! -t 0 && -t 1 && $plain == 0 && ${TERM:-dumb} != dumb ]]; th
 fi
 block='█'
 if ((plain || ${#block} != 1)) || [[ ! -t 1 || ! -t 0 || ${TERM:-dumb} == dumb ]]; then
-    printf 'BASH WRAPPED  /  %s\n%s commands  ·  %s distinct  ·  %s one-offs\n\n' "$label" "$total" "$unique" "$singles"
+    printf 'BASH WRAPPED  /  %s\n%s commands from %s %s  ·  %s distinct  ·  %s one-offs\n' "$label" "$total" "$entry_total" "$entry_label" "$unique" "$singles"
+    if ((agent_hits)); then
+        printf 'Possible AI activity: %s agent-like patterns (%d of %d history entries).\n' "$agent_label" "$agent_hits" "$entry_total"
+        printf 'Repeated inline scripts: %d  ·  Encoded pipelines: %d  ·  Long chains: %d\n' "$agent_scripts" "$agent_encoded" "$agent_chains"
+        printf 'These patterns also occur in human-written scripts. They do not prove AI authorship.\n'
+    fi
+    printf '\n'
     for i in "${!top[@]}"; do
         ((hits[i])) && printf '%d. %-18s %d\n' "$((i+1))" "${top[i]}" "${hits[i]}"
     done
@@ -1086,17 +1248,12 @@ if ((plain || ${#block} != 1)) || [[ ! -t 1 || ! -t 0 || ${TERM:-dumb} == dumb ]
     ((sudo_total)) && printf 'sudo: %d calls (%d%% of plays)\n' "$sudo_total" "$(((100*sudo_total+total/2)/total))"
     ((sudo_retry)) && printf 'Same request, with a polite “sudo” the second time: %d\n' "$sudo_retry"
     ((shell_pipes)) && printf 'Risky remix: curl/wget → bash/sh × %d. A pipe is not a code review. Read scripts before running them.\n' "$shell_pipes"
-    ((dated)) && printf 'Peak hour: %s:00 local  ·  %d dated entries across %d day(s)\n' "$peak" "$dated" "$days"
+    ((dated)) && printf 'Peak hour: %s:00 local  ·  %d dated commands across %d day(s)\n' "$peak" "$dated" "$days"
     if ((days > 1)); then
         printf 'Busiest day: %s (%d commands)\n' "$busiest_date" "$busiest_count"
-        printf 'Weekend plays: %d of %d dated entries (%d%%)\n' "$weekend" "$dated" "$weekend_pct"
+        printf 'Weekend plays: %d of %d dated commands (%d%%)\n' "$weekend" "$dated" "$weekend_pct"
     fi
     ((total > 1)) && printf 'First: %s  ·  Last: %s\n' "$book_first" "$book_last"
-    if ((agent_hits)); then
-        printf '\nPossible agent activity: %s agent-like patterns (%d of %d commands).\n' "$agent_label" "$agent_hits" "$total"
-        printf 'Repeated inline scripts: %d  ·  Encoded pipelines: %d  ·  Long chains: %d\n' "$agent_scripts" "$agent_encoded" "$agent_chains"
-        printf 'These patterns also occur in human-written scripts. They do not prove AI authorship.\n'
-    fi
     show_notes git_notes 'Git habits' plain
     show_notes habits 'Terminal habits' plain
     show_notes shortcuts 'Shell shortcuts' plain
@@ -1140,7 +1297,7 @@ rhythm() {
         for h in "${hours[@]}"; do wave+=${levels:(h*8+max-1)/max:1}; done
         center "$pop" "$wave"
         center "$ink" '00    06    12    18    '
-        blank; center "$ink" "$dated dated entries · local time"
+        blank; center "$ink" "$dated dated commands · local time"
     else
         center "$ink" 'One-hit wonders'
         blank; banner "$singles"; blank
@@ -1153,8 +1310,13 @@ story() {
     case $card in
         cover) cover; blank; center "$ink" 'Your shell has a soundtrack.' ;;
         volume) center "$ink" 'Your history in numbers'; blank; banner "$total"; blank
-           center "$ink" 'commands in the mix'; blank
-           center "$pop" "$unique distinct  /  $singles played once" ;;
+           center "$ink" "commands from $entry_total $entry_label"
+           center "$pop" "$unique distinct  /  $singles played once"
+           if ((agent_hits)); then
+               blank; center "$pop" "Possible AI activity  ·  $agent_share"
+               center "$ink" "$agent_hits of $entry_total entries matched."
+               center "$ink" 'Human scripts can match too.'
+           fi ;;
         favorite) center "$ink" 'Your most played command'; blank; banner "$favorite"; blank
            center "$pop" "$favorite"; center "$ink" "${hits[0]} plays  ·  $share% of the mix" ;;
         chart) chart ;;
@@ -1172,14 +1334,6 @@ story() {
            center "$ink" "$days active days  ·  $dated dated plays"
            center "$ink" "$weekend_pct% fell on weekends" ;;
         habits) show_notes habits 'TERMINAL HABITS' 0 "$((${#habits[@]}>9 ? 9 : ${#habits[@]}))" ;;
-        agents) center "$ink" 'POSSIBLE AGENT ACTIVITY'; blank
-           banner "$agent_share"; blank
-           center "$pop" "$agent_label ($agent_hits of $total)"
-           ((agent_scripts)) && center "$ink" "Repeated inline scripts: $agent_scripts"
-           ((agent_encoded)) && center "$ink" "Encoded data pipelines: $agent_encoded"
-           ((agent_chains)) && center "$ink" "Long command chains: $agent_chains"
-           blank; center "$pop" 'A pattern match, not proof of AI.'
-           center "$ink" 'Human-written scripts can match too.' ;;
         shortcuts) show_notes shortcuts 'SHELL SHORTCUTS' ;;
         git) if ((${#git_notes[@]})); then
                show_notes git_notes "YOUR GIT ROTATION  /  $git_total calls"
@@ -1232,7 +1386,7 @@ render() {
     local card=${cards[page]} theme=$page
     case $card in
         cover|volume|favorite|chart) ;;
-        rhythm|duet|dirs|habits|agents) theme=5 ;;
+        rhythm|duet|dirs|habits) theme=5 ;;
         shortcuts) theme=4 ;;
         repeat|singles|sudo) theme=6 ;;
         calendar|switches) theme=2 ;;
