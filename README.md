@@ -54,7 +54,7 @@ Set `NO_MOTION=1` to freeze the cover waveform or `NO_COLOR=1` for monochrome. P
 
 ## What gets counted?
 
-Bash Wrapped reads history locally. It never executes, modifies or uploads your entries. It counts the first recognizable command on each physical line: `git status | less` counts as `git`, while `sudo apt update` counts as `sudo`. A transition compares neighboring counted entries in file order, even across sessions.
+Bash Wrapped reads history locally. It never executes, modifies or uploads your entries. It groups simple, complete here-documents and skips long standalone encoded fragments. Otherwise, it counts the first recognizable command per line: `git status | less` counts as `git`, while `sudo apt update` counts as `sudo`. A transition compares neighboring counted entries in file order, even across sessions.
 
 The report shows command names rather than full command lines. **Review it before sharing:** private script names can appear, and the parser can mistake lines from pasted or multiline input for commands.
 

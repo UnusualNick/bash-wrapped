@@ -29,7 +29,7 @@ analyze() {
     local -A counts=() active=() pairs=()
     local -a order=() pair_order=() day_order=()
     local marker='^#([0-9]{1,12})$' executable
-    local git_action='^[[:space:]]+(status|commit|push)($|[[:space:];|&<>])'
+    local git_action='^[[:space:]]+(status|commit|push|diff)($|[[:space:];|&<>])'
     local up_one='^[[:space:]]+\.\.[[:space:]]*$'
     # Accept a literal or a single quoted value, but never expand shell syntax.
     local assignment="^[a-zA-Z_][a-zA-Z0-9_]*=('[^']*'|\"[^\"\\\`$]*\"|[a-zA-Z0-9_./:+,@%=-]*)[[:space:]]+"
@@ -46,6 +46,8 @@ analyze() {
     local operand="('[^-'][^']*'|\"[^\"\\\`$-][^\"\\\`$]*\"|[a-zA-Z0-9_./:+,@%=?~][a-zA-Z0-9_./:+,@%=?~-]*)"
     local cat_pipe="^[[:blank:]]+$operand[[:blank:]]*\|[[:blank:]]*grep[[:blank:]]+$operand[[:blank:]]*$"
     local count_pipe="^[[:blank:]]+$operand[[:blank:]]+$operand[[:blank:]]*\|[[:blank:]]*wc[[:blank:]]+-l[[:blank:]]*$"
+    local help_flag="^[[:blank:]]+--help([[:blank:]]+$word)*[[:blank:]]*$"
+    local history_pipe="^[[:blank:]]*\|[[:blank:]]*(grep|rg)([[:blank:]]+$word)+[[:blank:]]*$"
     local directory="^[[:blank:]]+$word[[:blank:]]*$" dest
     local hidden='^[[:blank:]]+-(a|la|al)[[:blank:]]*$'
     local previous='' original='' prior='' kind='' args
@@ -75,6 +77,7 @@ analyze() {
     typo_target='' typo_target_hits=0 python_swaps=0 pip_swaps=0
     fastfetch_calls=0 neofetch_calls=0 microfetch_calls=0
     shell_pipes=0
+    cd_ls=0 help_calls=0 history_search=0 git_diff_calls=0
     total=0 unique=0 singles=0 streak=0 streak_cmd='' dated=0 peak='' days=0
     pair_first='' pair_second='' pair_hits=0 switch_count=0 book_first='' book_last=''
     busiest_date='' busiest_count=0 weekend=0
@@ -84,8 +87,22 @@ analyze() {
     for ((i=0; i<5; i++)); do top[i]=''; hits[i]=0; done
     [[ -z ${year:-} || $year =~ ^[0-9]{4}$ ]] || return 2
 
-    while IFS= read -r line || [[ -n $line ]]; do
-        line=${line%$'\r'}
+    # Look ahead for closed heredocs. Don't swallow the rest of a truncated
+    # history or count pasted program lines as shell commands.
+    local -a input=()
+    local pos end stop delimiter part body_lines body_bytes program_lines
+    local opener="(^|[^<])<<-?[[:blank:]]*['\"]?([a-zA-Z_][a-zA-Z0-9_]*)['\"]?[[:blank:]]*$"
+    local code='(^|[^[:alnum:]_])(import|from|def|print|open|assert|read_text|write_text|console|require|const|function|echo|printf|grep|sed|awk|export|set|if|for|while)([^[:alnum:]_]|$)'
+    local interpreter='(^|[[:blank:]/])(python[23]?|node|ruby|perl|bash|sh|zsh)([[:blank:]]|$)'
+    local runner='^(docker|podman|kubectl|ssh|sudo|env|bash|sh|zsh)$'
+    local inline='(bash|sh|zsh|python[23]?|node|perl|ruby)[[:blank:]]+-[a-z]*[ce]([[:blank:]]|$)'
+    local blob='[[:alnum:]+/]{160,}' decode='[|][[:blank:]]*base64[[:blank:]]+(-d|--decode)([[:blank:]|]|$)'
+    local ops family count
+    local -A candidates=()
+    agent_scripts=0 agent_encoded=0 agent_chains=0 agent_hits=0 agent_share='0%'
+    mapfile -t input
+    for ((pos=0;pos<${#input[@]};pos++)); do
+        line=${input[pos]%$'\r'}
         if [[ $line =~ $marker ]]; then
             stamp=${BASH_REMATCH[1]}
             continue
@@ -96,9 +113,29 @@ analyze() {
             printf -v date '%(%Y-%m-%d %u %H)T' "$((10#$stamp))" || date=''
             stamp=''
         fi
-        [[ -z ${year:-} || ${date%%-*} == "$year" ]] || continue
         line=${line#"${line%%[![:space:]]*}"}
         [[ -n $line && $line != '#'* ]] || continue
+        body_lines=0 body_bytes=0 program_lines=0
+        if [[ $line == *'<<'* && $line =~ $opener ]]; then
+            delimiter=${BASH_REMATCH[2]}
+            stop=$((pos+513))
+            ((stop < ${#input[@]})) || stop=${#input[@]}
+            for ((end=pos+1;end<stop;end++)); do
+                part=${input[end]%$'\r'}
+                part=${part#"${part%%[!$'\t']*}"}
+                if [[ $part == "$delimiter" || $part == "$delimiter'" || $part == "$delimiter\"" ]]; then
+                    body_lines=$((end-pos-1))
+                    pos=$end
+                    break
+                fi
+                [[ $part =~ $marker ]] && break
+                body_bytes=$((body_bytes+${#part}+1))
+                [[ $part =~ $code ]] && ((++program_lines))
+            done
+        fi
+        [[ -z ${year:-} || ${date%%-*} == "$year" ]] || continue
+        # Encoded fragments can occur outside a complete heredoc in saved history.
+        if ((${#line} >= 120)) && [[ $line =~ ^[[:alnum:]+/]{120,}={0,2}$ ]]; then continue; fi
         # Only the preceding entry is needed for literal retry comparisons.
         previous=$original prior=$kind last_exe=$bare original='' kind='' bare=''
         line=${line%"${line##*[![:space:]]}"}
@@ -113,6 +150,31 @@ analyze() {
         executable=${BASH_REMATCH[1]}
         cmd=${executable##*/}
         [[ $cmd =~ ^[a-zA-Z0-9_.+][a-zA-Z0-9_.+-]*$ && $cmd != .. ]] || continue
+
+        # Only count repeated combinations of independent signals. No line
+        # qualifies just for being long, using a container, or calling a CLI.
+        family=''
+        if ((body_lines>=4 && body_bytes+${#line}>=200 && program_lines>=2)) && [[ $line =~ $interpreter ]]; then
+            if [[ $cmd =~ $runner ]]; then family=script
+            elif ((body_bytes>=400 && program_lines>=3)); then family=script
+            fi
+        elif ((${#line}>=180)) && [[ $cmd == printf || $cmd == echo ]] &&
+             [[ $line =~ $decode && $line =~ $blob && $line == *'|'*'|'* ]]; then
+            family=encoded
+        elif ((${#line}>=350)) && [[ $line =~ $code ]]; then
+            ops=${line//&&/;}; ops=${ops//\|\|/;}; ops=${ops//[^;|]/}
+            if ((${#ops}>=4)) && [[ $line =~ $inline ]]; then
+                family=chain
+            elif ((${#line}>=600 && ${#ops}>=6)) &&
+                 [[ $line =~ (head|tail|sed|grep|awk)[[:blank:]] && $line =~ (printf|echo)[[:blank:]] ]]; then
+                family=chain
+            fi
+        fi
+        if [[ -n $family ]]; then
+            # Only use validated basenames and fixed labels as keys.
+            name=$family:$cmd
+            candidates[$name]=$(( ${candidates[$name]:-0} + 1 ))
+        fi
 
         [[ $executable == "$cmd" ]] && bare=$cmd
         if [[ -n $last_exe ]]; then
@@ -134,7 +196,11 @@ analyze() {
 
         # Keep action tags distinct from real executable names.
         kind=$cmd args=${line#"$executable"}
+        if [[ $cmd == man || $cmd == help || ( $args == *--help* && $args =~ $help_flag ) ]]; then
+            ((++help_calls))
+        fi
         case $cmd in
+            history) [[ $args =~ $history_pipe ]] && ((++history_search)) ;;
             git)
                 ((++git_total))
                 if [[ $args =~ $git_action ]]; then
@@ -144,6 +210,7 @@ analyze() {
                             kind=git:status
                             [[ $prior == git:status ]] && ((++status_repeat)) ;;
                         commit) ((++git_commit)) ;;
+                        diff) ((++git_diff_calls)) ;;
                         push)
                             ((++git_push))
                             [[ $date == *' 5 '* && ${date##* } > 16 ]] && ((++friday_push)) ;;
@@ -160,10 +227,12 @@ analyze() {
                 ((++cd_total))
                 if [[ $args =~ $up_one ]]; then
                     ((++cd_up))
+                    kind=cd:operand
                     [[ $prior == cd:into ]] && ((++boomerang))
                 elif [[ $args =~ $directory ]]; then
                     dest=${BASH_REMATCH[1]}
                     case $dest in \'*|\"*) dest=${dest:1:-1} ;; esac
+                    [[ -n $dest && $dest != -?* ]] && kind=cd:operand
                     # A single parent step only retraces a one-level descent.
                     dest=${dest#./}
                     dest=${dest%/}
@@ -179,6 +248,7 @@ analyze() {
             cat) [[ $args =~ $cat_pipe ]] && ((++cat_grep)) ;;
             grep) [[ $args =~ $count_pipe ]] && ((++grep_count)) ;;
             ls)
+                [[ $prior == cd:operand || $prior == cd:into ]] && ((++cd_ls))
                 if [[ -z $args ]]; then
                     kind=ls:bare
                 elif [[ $prior == ls:bare && $args =~ $hidden ]]; then
@@ -224,6 +294,28 @@ analyze() {
             ((++active[$day]))
         fi
     done
+    for name in "${!candidates[@]}"; do
+        count=${candidates[$name]}
+        ((count>=3)) || continue
+        case $name in
+            script:*) agent_scripts=$((agent_scripts+count)) ;;
+            encoded:*) agent_encoded=$((agent_encoded+count)) ;;
+            chain:*) agent_chains=$((agent_chains+count)) ;;
+        esac
+    done
+    agent_hits=$((agent_scripts+agent_encoded+agent_chains))
+    if ((agent_hits)); then
+        # Round down the share of *matches*, not a probability of authorship.
+        agent_share="$((100*agent_hits/total))%"
+        if [[ $agent_share == '0%' ]]; then
+            agent_share='<1%'
+            agent_label='Less than 1% matched'
+        elif ((100*agent_hits%total)); then
+            agent_label="At least $agent_share matched"
+        else
+            agent_label="$agent_share matched"
+        fi
+    fi
     # Clear captures without assigning BASH_REMATCH (readonly in older Bash).
     [[ '' =~ x ]] || :
     python_swap=$((python_swaps + pip_swaps))
@@ -515,6 +607,51 @@ equal "$sudo_retry $python_swap $fetch_calls $cat_grep $grep_count $ls_hidden" '
 equal "$typo_target $typo_target_hits" 'git 3'
 equal "$python_swaps $pip_swaps" '1 1'
 
+analyze <<'INPUT'
+cd 'some dir'
+ls -la
+cd ..
+/bin/ls
+cd /tmp/sub
+#123
+ls
+cd -
+ls
+man --help
+help cd
+A=one /usr/bin/tool --help
+./tool --help topic
+history | grep -i 'two words'
+history|rg pattern
+git diff
+/usr/bin/git diff --stat
+INPUT
+equal "$cd_ls $help_calls $history_search $git_diff_calls" '4 4 2 2'
+
+analyze <<'INPUT'
+cd
+ls
+cd -P
+ls
+cd folder
+pwd
+ls
+cd folder && other
+ls
+manual
+helper
+tool topic --help
+tool --helpful
+tool --help | other
+history || grep topic
+history | rgrep topic
+history | cat | rg topic
+echo 'history | grep topic'
+git diff-tree
+git show diff
+INPUT
+equal "$cd_ls $help_calls $history_search $git_diff_calls" '0 0 0 0'
+
 # Count corrections, not ordinary uses. ls reaches two before cd.
 analyze <<'INPUT'
 ls
@@ -728,6 +865,45 @@ for value in "${hours[@]}"; do equal "$value" 0; done
 
 year=''
 printf 'foo\r\nfoo' | (analyze; equal "$total $streak ${top[0]}" '2 2 foo')
+# A repeated command structure is evidence of automation, not its author.
+printf -v padding '%0300d' 0
+script="docker exec sample python3 <<'PY'
+import math
+print(1)
+print(2)
+# $padding
+PY"
+analyze <<< "$script
+$script
+ls"
+equal "$total $agent_hits" '3 0'
+analyze <<< "$script
+$script
+$script
+pwd"
+equal "$total $agent_scripts $agent_share" '4 3 75%'
+encoded="printf '%s' '$padding' | base64 -d | cat"
+chain="bash -lc 'echo $padding; echo a && echo b | grep b; echo c'"
+analyze <<< "$encoded
+$encoded
+$encoded
+$chain
+$chain
+$chain
+$padding
+echo $padding"
+equal "$total $agent_hits $agent_encoded $agent_chains" '7 6 3 3'
+analyze <<< $'cat <<END\nnot_a_command\nEND\ncat <<BROKEN\npwd'
+equal "$total $agent_hits $book_last" '3 0 pwd'
+export TZ=UTC0
+year=1970
+analyze <<< "#1704067200
+$script
+#0
+$script
+#1
+$script"
+equal "$total $dated $agent_hits" '2 2 0'
 year='20xx'
 if analyze <<< 'foo'; then exit 1; else equal "$?" 2; fi
 printf 'PASS: %d checks plus unterminated-line test\n' "$checks"
@@ -745,7 +921,8 @@ usage() {
         'Use arrows or h/l to browse, Space or Enter to advance, q to quit.' \
         'Jump to cards 1-9 by number or press 0 for the finale.' \
         'Use a UTF-8 terminal (40x20 or larger). NO_COLOR=1 and NO_MOTION=1 supported.' '' \
-        'Counts the first recognizable command name per physical line, in file order.' \
+        'Counts leading commands in file order, grouping simple here-documents.' \
+        'Automation estimates count repeated patterns, not verified AI authorship.' \
         'Transitions compare neighboring counted entries, even across sessions.' \
         'Local dates use Bash #epoch markers. Undated lines are excluded by --year.' \
         'History is never executed or modified. Review names before sharing:' \
@@ -770,7 +947,7 @@ demo_history() {
         esac
         printf '#%d\n%s\n' "$((anchor + day*86400 + (hour-12)*3600 + i%30*60))" "$track"
     done
-    printf '%s\n' 'clear' 'fastfetch' 'cat notes | grep TODO' 'grep TODO notes | wc -l' 'uptime'
+    printf '%s\n' 'cat notes | grep TODO' 'grep TODO notes | wc -l' 'cat log | grep TODO' 'grep TODO log | wc -l' 'uptime'
 }
 
 file=${HISTFILE:-$HOME/.bash_history} year='' mode='' plain=0
@@ -810,15 +987,27 @@ case $favorite in
 esac
 # Share the observation copy between the story and plain text report.
 # Each observation pairs a name with the measured behavior and a tip or joke.
-habits=() shortcuts=() git_notes=()
+habits=() shortcuts=() git_notes=() habit_scores=()
 note() {
     local -n group=$1
-    if (($2)); then group+=("$3" "$4" "$5"); fi
+    local i=0
+    # One occurrence is a story, not a habit. Rank recurring traits by count.
+    if [[ $1 == habits ]]; then
+        (($2 >= 3)) || return 0
+        while ((i < ${#habit_scores[@]} && habit_scores[i] >= $2)); do ((++i)); done
+        habit_scores=("${habit_scores[@]:0:i}" "$2" "${habit_scores[@]:i}")
+        group=("${group[@]:0:i*3}" "$3" "$4" "$5" "${group[@]:i*3}")
+    elif (($2 >= 2)); then
+        group+=("$3" "$4" "$5")
+    fi
 }
 note habits "$pwd_calls" 'Where am I?' "pwd · $pwd_calls of $total commands" 'You checked your working directory.'
 note habits "$clear_calls" 'Clean freak' "clear · $clear_calls of $total commands" 'Ctrl+L clears the screen, too.'
 typo_label="$fast_shooter likely typos"
-((fast_shooter == 1)) && typo_label='1 likely typo'
+note habits "$cd_ls" 'Lights on' "cd → ls: $cd_ls of $cd_total cd calls" 'You looked around after moving in.'
+note habits "$help_calls" 'By the book' "man, help or --help: $help_calls calls" 'You read the instructions.'
+note habits "$history_search" 'Déjà vu' "history piped to grep/rg: $history_search" 'Ctrl+R searches past commands, too.'
+note habits "$git_diff_calls" 'Before and after' "git diff: $git_diff_calls of $git_total Git calls" 'You checked what changed.'
 note habits "$fast_shooter" "Fast Shooter  ·  $typo_label" "Top correction: $typo_target × $typo_target_hits" 'Your fingers got there first.'
 note habits "$vim_escape" 'Escape artist' "Vim quit commands in Bash: $vim_escape" 'You were already out of Vim.'
 note habits "$python_swap" "Python roulette  × $python_swap" "python → python3: $python_swaps" "pip → pip3: $pip_swaps"
@@ -867,7 +1056,7 @@ cards=('' cover volume)
 ((unique > 1 && singles > 0)) && cards+=(singles)
 # Keep full explanations and breathing room even at the 40x20 minimum.
 ((${#habits[@]})) && cards+=(habits)
-((${#habits[@]}>9)) && cards+=(more_habits)
+((agent_hits)) && cards+=(agents)
 ((${#shortcuts[@]})) && cards+=(shortcuts)
 ((total > 1)) && cards+=(bookends)
 cards+=(persona)
@@ -903,6 +1092,11 @@ if ((plain || ${#block} != 1)) || [[ ! -t 1 || ! -t 0 || ${TERM:-dumb} == dumb ]
         printf 'Weekend plays: %d of %d dated entries (%d%%)\n' "$weekend" "$dated" "$weekend_pct"
     fi
     ((total > 1)) && printf 'First: %s  ·  Last: %s\n' "$book_first" "$book_last"
+    if ((agent_hits)); then
+        printf '\nPossible agent activity: %s agent-like patterns (%d of %d commands).\n' "$agent_label" "$agent_hits" "$total"
+        printf 'Repeated inline scripts: %d  ·  Encoded pipelines: %d  ·  Long chains: %d\n' "$agent_scripts" "$agent_encoded" "$agent_chains"
+        printf 'These patterns also occur in human-written scripts. They do not prove AI authorship.\n'
+    fi
     show_notes git_notes 'Git habits' plain
     show_notes habits 'Terminal habits' plain
     show_notes shortcuts 'Shell shortcuts' plain
@@ -977,12 +1171,15 @@ story() {
            center "$pop" "commands on $busiest_date"; blank
            center "$ink" "$days active days  ·  $dated dated plays"
            center "$ink" "$weekend_pct% fell on weekends" ;;
-        habits) if ((${#habits[@]}>9)); then
-               show_notes habits 'TERMINAL HABITS  ·  1/2' 0 9
-           else
-               show_notes habits 'TERMINAL HABITS'
-           fi ;;
-        more_habits) show_notes habits 'TERMINAL HABITS  ·  2/2' 9 ;;
+        habits) show_notes habits 'TERMINAL HABITS' 0 "$((${#habits[@]}>9 ? 9 : ${#habits[@]}))" ;;
+        agents) center "$ink" 'POSSIBLE AGENT ACTIVITY'; blank
+           banner "$agent_share"; blank
+           center "$pop" "$agent_label ($agent_hits of $total)"
+           ((agent_scripts)) && center "$ink" "Repeated inline scripts: $agent_scripts"
+           ((agent_encoded)) && center "$ink" "Encoded data pipelines: $agent_encoded"
+           ((agent_chains)) && center "$ink" "Long command chains: $agent_chains"
+           blank; center "$pop" 'A pattern match, not proof of AI.'
+           center "$ink" 'Human-written scripts can match too.' ;;
         shortcuts) show_notes shortcuts 'SHELL SHORTCUTS' ;;
         git) if ((${#git_notes[@]})); then
                show_notes git_notes "YOUR GIT ROTATION  /  $git_total calls"
@@ -1035,7 +1232,7 @@ render() {
     local card=${cards[page]} theme=$page
     case $card in
         cover|volume|favorite|chart) ;;
-        rhythm|duet|dirs|habits|more_habits) theme=5 ;;
+        rhythm|duet|dirs|habits|agents) theme=5 ;;
         shortcuts) theme=4 ;;
         repeat|singles|sudo) theme=6 ;;
         calendar|switches) theme=2 ;;
