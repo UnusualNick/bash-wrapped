@@ -65,6 +65,10 @@ For Bash, the parser groups simple, complete here-documents. For fish, it reads 
 
 The report shows command names rather than full command lines. **Review it before sharing:** private script names can appear, and the parser can mistake lines from pasted or multiline input for commands.
 
+## Contributors
+
+Thanks to [@RenamQ](https://github.com/RenamQ) for adding [fish history support](https://github.com/UnusualNick/bash-wrapped/pull/1) in our first pull request!
+
 ## License
 
 [WTFPL, version 2](LICENSE).
