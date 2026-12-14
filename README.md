@@ -1,6 +1,6 @@
 # Bash Wrapped
 
-What do you usually run right after `cd`? How many times did you check `git status`? Bash Wrapped turns your saved Bash history into a Spotify Wrapped–style recap in your terminal.
+What do you usually run right after `cd`? How many times did you check `git status`? Bash Wrapped turns your saved Bash or fish history into a Spotify Wrapped–style recap in your terminal.
 
 <p align="center">
   <img src="docs/cover.png" width="720" alt="Bash Wrapped demo cover with green curly braces around BASH above pink WRAPPED lettering">
@@ -44,11 +44,12 @@ These screenshots use `--demo`. Your cards depend on what’s in your history.
 
 ```bash
 ./bash-wrapped.sh --file "$HISTFILE"   # use your current shell's history path
+./bash-wrapped.sh --file ~/.local/share/fish/fish_history # fish history
 ./bash-wrapped.sh --year 2026          # timestamped entries in that local year
 ./bash-wrapped.sh --plain > recap.txt  # save a text report
 ```
 
-By default, Bash Wrapped reads the exported `HISTFILE` or falls back to `~/.bash_history`. If recent commands are missing, run `history -a` in your interactive Bash session to append them before starting the recap. The year filter uses Bash's `#epoch` timestamp lines and excludes undated entries.
+By default, Bash Wrapped reads the exported `HISTFILE`, or uses fish's history under `${XDG_DATA_HOME:-~/.local/share}/fish/fish_history` when `SHELL` points to fish, and otherwise falls back to `~/.bash_history`. If you started fish from another shell or set a custom `fish_history` session name, pass its history path with `--file`; custom names are stored as `${XDG_DATA_HOME:-~/.local/share}/fish/<name>_history`. History format is detected from the first nonempty line. If recent commands are missing, run `history -a` in Bash or `history save` in fish before starting the recap. The year filter uses Bash's `#epoch` lines or fish timestamps and excludes undated entries.
 
 Set `NO_MOTION=1` to freeze the cover waveform or `NO_COLOR=1` for monochrome. Piping or redirecting output automatically selects the plain report. Run `./bash-wrapped.sh --self-test` to check the analyzer with synthetic data.
 
@@ -60,7 +61,7 @@ Bash Wrapped reads history locally. It never executes, modifies or uploads your 
 - `sudo apt update` adds one command: `apt`. The use of `sudo` is tracked separately.
 - A pipeline still counts as **one history entry** for the automation estimate. That estimate measures patterns, not who wrote the commands.
 
-Bash Wrapped groups simple, complete here-documents and skips long standalone encoded fragments. Transitions follow counted commands in file order, even across sessions.
+For Bash, the parser groups simple, complete here-documents. For fish, it reads the first line of each saved command and ignores path metadata. Both formats skip long standalone encoded fragments. Transitions follow counted commands in file order, even across sessions.
 
 The report shows command names rather than full command lines. **Review it before sharing:** private script names can appear, and the parser can mistake lines from pasted or multiline input for commands.
 

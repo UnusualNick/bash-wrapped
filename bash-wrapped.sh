@@ -183,7 +183,13 @@ analyze() {
     mapfile -t input
     for ((pos=0;pos<${#input[@]};pos++)); do
         line=${input[pos]%$'\r'}
-        if [[ $line =~ $marker ]]; then
+        if [[ ${1-} == fish ]]; then
+            # Fish has explicit record boundaries. Never interpret a command
+            # beginning with #digits as the next record's timestamp.
+            stamp=${line%%$'\t'*}
+            [[ $stamp =~ ^[0-9]{1,12}$ ]] || stamp=''
+            line=${line#*$'\t'}
+        elif [[ $line =~ $marker ]]; then
             stamp=${BASH_REMATCH[1]}
             continue
         fi
@@ -196,7 +202,7 @@ analyze() {
         line=${line#"${line%%[![:space:]]*}"}
         [[ -n $line && $line != '#'* ]] || continue
         body_lines=0 body_bytes=0 program_lines=0
-        if [[ $line == *'<<'* && $line =~ $opener ]]; then
+        if [[ ${1-} != fish && $line == *'<<'* && $line =~ $opener ]]; then
             delimiter=${BASH_REMATCH[2]}
             stop=$((pos+513))
             ((stop < ${#input[@]})) || stop=${#input[@]}
@@ -465,6 +471,55 @@ analyze() {
     return 0
 }
 
+# Convert fish's saved entries to the analyzer's timestamp/command stream.
+# Only top-level cmd/when fields are used; paths and other metadata are ignored.
+fish_history() {
+    local line cmd='' stamp='' have=0
+    while IFS= read -r line || [[ -n $line ]]; do
+        line=${line%$'\r'}
+        if [[ $line == '- cmd: '* ]]; then
+            if ((have)); then
+                printf '%s\t' "$stamp"
+                fish_command "$cmd"
+            fi
+            cmd=${line#- cmd: } stamp='' have=1
+        elif ((have)) && [[ $line =~ ^'  when: '([0-9]{1,12})$ ]]; then
+            stamp=${BASH_REMATCH[1]}
+        fi
+    done
+    if ((have)); then
+        printf '%s\t' "$stamp"
+        fish_command "$cmd"
+    fi
+}
+
+# A fish entry can contain escaped newlines. Count only its first command line,
+# while distinguishing a literal backslash (\\) from a newline escape (\n).
+fish_command() {
+    local rest=$1 out='' head
+    while [[ $rest == *\\* ]]; do
+        head=${rest%%\\*}; rest=${rest#*\\}
+        out+=$head
+        case $rest in
+            n*) rest=''; break ;;
+            \\*) out+='\'; rest=${rest:1} ;;
+            *) out+='\'${rest:0:1}; rest=${rest:1} ;;
+        esac
+    done
+    printf '%s\n' "$out$rest"
+}
+
+# Fish history starts with a top-level command field; Bash history does not.
+history_format() {
+    local line
+    while IFS= read -r line || [[ -n $line ]]; do
+        [[ $line =~ ^[[:space:]]*$ ]] && continue
+        [[ $line == '- cmd: '* ]] && { printf 'fish\n'; return; }
+        break
+    done
+    printf 'bash\n'
+}
+
 # Five scanlines per glyph. Half blocks bevel the corners and narrow stems.
 _wrapped_type() {
     local text=${1^^} ink=$2 ch gap='' i r
@@ -536,7 +591,7 @@ banner() {
 }
 
 cover() {
-    _wrapped_type '{BASH}' "$accent"
+    _wrapped_type "{$brand}" "$accent"
     center "$accent" "$waveform"
     _wrapped_type WRAPPED "$pop"
 }
@@ -1060,6 +1115,46 @@ $script"
 equal "$total $dated $agent_hits" '2 2 0'
 year='20xx'
 if analyze <<< 'foo'; then exit 1; else equal "$?" 2; fi
+year=1970 TZ=UTC0
+analyze fish < <(fish_history <<'INPUT'
+- cmd: git status
+  when: 172800
+  paths:
+    - secret
+- cmd: cd ..
+  when: 259200
+- cmd: echo hello\nprivate
+  when: 1704067200
+INPUT
+)
+equal "$total $dated $git_status $cd_up" '2 2 1 1'
+equal "$busiest_date $weekend" '1970-01-03 2'
+year=''
+analyze fish < <(fish_history <<'INPUT'
+- cmd: echo\npwd
+  when: 172800
+- cmd: git status\necho done
+  when: 172800
+- cmd: printf \\n
+  when: 172800
+INPUT
+)
+equal "$total $git_status ${top[0]} ${top[1]} ${top[2]}" '3 1 echo git printf'
+equal "$(history_format <<< $'\n- cmd: git status')" fish
+equal "$(history_format <<< 'git status')" bash
+analyze fish < <(fish_history <<'INPUT'
+- cmd: echo a\\|pwd
+- cmd: printf \\n | sort
+- cmd: #1704067200
+- cmd: cat <<END
+- cmd: ls
+- cmd: END
+- cmd: sudo apt update | grep x | sort | uniq | ignored
+  when: 1704067200
+INPUT
+)
+equal "$entry_total $total $dated $sudo_total $book_last" '6 10 4 1 uniq'
+equal "$(fish_command 'printf \\n')" 'printf \n'
 printf 'PASS: %d checks plus unterminated-line test\n' "$checks"
 )
 
@@ -1067,7 +1162,7 @@ fail() { printf 'bash-wrapped.sh: %s\n' "$1" >&2; exit 1; }
 usage() {
     printf '%s\n' 'Usage: bash-wrapped.sh [--demo | --file PATH] [--year YYYY] [--plain]' \
         '  --demo       Play a synthetic history instead of reading yours' \
-        '  --file PATH  Read a saved history (default: $HISTFILE or ~/.bash_history)' \
+        '  --file PATH  Read a Bash or fish history file (format detected automatically)' \
         '  --year YYYY  Include only entries timestamped in this local year' \
         '  --plain      Print a text recap instead of the interactive story' \
         '  --self-test  Check the analyzer with synthetic data' \
@@ -1079,7 +1174,7 @@ usage() {
         'A pipeline is one entry for the automation estimate.' \
         'Automation estimates count repeated patterns, not verified AI authorship.' \
         'Transitions compare neighboring counted entries, even across sessions.' \
-        'Local dates use Bash #epoch markers. Undated lines are excluded by --year.' \
+        'Local dates use Bash #epoch markers or fish timestamps. --year excludes undated entries.' \
         'History is never executed or modified. Review names before sharing:' \
         'multiline input can be mistaken for commands. Counts do not imply success.'
 }
@@ -1105,7 +1200,10 @@ demo_history() {
     printf '%s\n' 'cat notes | grep TODO' 'grep TODO notes | wc -l' 'cat log | grep TODO' 'grep TODO log | wc -l' 'uptime'
 }
 
-file=${HISTFILE:-$HOME/.bash_history} year='' mode='' plain=0
+brand=BASH file=${HISTFILE:-$HOME/.bash_history} year='' mode='' plain=0
+if [[ -z ${HISTFILE:-} && ${SHELL##*/} == fish ]]; then
+    file=${XDG_DATA_HOME:-$HOME/.local/share}/fish/fish_history
+fi
 while (($#)); do
     case $1 in
         --demo) [[ -z $mode ]] || fail 'Choose one input.'; mode=demo ;;
@@ -1124,7 +1222,12 @@ if [[ $mode == demo ]]; then
     analyze < <(demo_history)
 else
     [[ -f $file && -r $file ]] || fail 'Cannot read history. Try --file PATH or --demo.'
-    analyze < "$file"
+    if [[ $(history_format < "$file") == fish ]]; then
+        brand=FISH
+        analyze fish < <(fish_history < "$file")
+    else
+        analyze < "$file"
+    fi
 fi
 if ((!total)); then
     [[ -z $year ]] || fail "No timestamped commands found for $year. Try without --year."
@@ -1227,7 +1330,7 @@ if [[ $- == *s* && ! -t 0 && -t 1 && $plain == 0 && ${TERM:-dumb} != dumb ]]; th
 fi
 block='█'
 if ((plain || ${#block} != 1)) || [[ ! -t 1 || ! -t 0 || ${TERM:-dumb} == dumb ]]; then
-    printf 'BASH WRAPPED  /  %s\n%s commands from %s %s  ·  %s distinct  ·  %s one-offs\n' "$label" "$total" "$entry_total" "$entry_label" "$unique" "$singles"
+    printf '%s WRAPPED  /  %s\n%s commands from %s %s  ·  %s distinct  ·  %s one-offs\n' "$brand" "$label" "$total" "$entry_total" "$entry_label" "$unique" "$singles"
     if ((agent_hits)); then
         printf 'Possible AI activity: %s agent-like patterns (%d of %d history entries).\n' "$agent_label" "$agent_hits" "$entry_total"
         printf 'Repeated inline scripts: %d  ·  Encoded pipelines: %d  ·  Long chains: %d\n' "$agent_scripts" "$agent_encoded" "$agent_chains"
@@ -1409,7 +1512,7 @@ render() {
         if ((i<=page)); then progress+=$played; else progress+=$remaining; fi
     done
     center "$accent" "${progress% }"
-    center "$ink" "BASH WRAPPED · $label · $page/$pages"
+    center "$ink" "$brand WRAPPED · $label · $page/$pages"
     printf -v frame '%s\e[2J\e[2;%dH%s\e[3;%dH%s%s' "$ink" "$left" "${rows[0]}" "$left" "$ink" "${rows[1]}"
     rows=(); story
     y=$(((height-${#rows[@]})/2+2))
