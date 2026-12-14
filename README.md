@@ -1,5 +1,11 @@
 # Bash Wrapped
 
+[![Bash 4.4 or newer](https://img.shields.io/badge/Bash-4.4%2B-5fff87?style=flat-square&logo=gnubash&logoColor=white&labelColor=212121)](https://www.gnu.org/software/bash/)
+[![History formats: Bash and fish](https://img.shields.io/badge/history-Bash_%2B_fish-87d7ff?style=flat-square&labelColor=212121)](#choose-your-history)
+[![GitHub stars](https://img.shields.io/github/stars/UnusualNick/bash-wrapped?style=flat-square&logo=github&color=ffff87&labelColor=212121)](https://github.com/UnusualNick/bash-wrapped/stargazers)
+[![GitHub contributors](https://img.shields.io/github/contributors/UnusualNick/bash-wrapped?style=flat-square&color=ff87ff&labelColor=212121)](#contributors)
+[![WTFPL v2](https://img.shields.io/badge/license-WTFPL_v2-5fff87?style=flat-square&labelColor=212121)](LICENSE)
+
 What do you usually run right after `cd`? How many times did you check `git status`? Bash Wrapped turns your saved Bash or fish history into a Spotify Wrapped–style recap in your terminal.
 
 <p align="center">
