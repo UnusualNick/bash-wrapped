@@ -102,6 +102,153 @@ _wrapped_sudo() {
     _wrapped_command
 }
 
+# Count separators across the opener, beyond the four ranked stages. Skip
+# quoted/escaped text, comments and redirections; never inspect heredoc data.
+_wrapped_separators() {
+    local text=$1 token prev='' plain='^[^;&|<>#"'\''`\\]+'
+    local quoted="^('[^']*'|\"([^\"\\\\]|\\\\.)*\"|\`([^\`\\\\]|\\\\.)*\`)"
+    while [[ $text == *['|;&']* ]]; do
+        case $text in
+            '"'*|"'"*|'`'*) [[ $text =~ $quoted ]] || break; token=${BASH_REMATCH[0]} ;;
+            '\'*) token=${text:0:2} ;;
+            '#'*) [[ $prev == [[:blank:]\;\|\&] ]] && break; token='#' ;;
+            '>&'*|'<&'*|'&>'*|'>|'*) token=${text:0:2} ;;
+            '&&'*|'||'*|';;'*|';&'*) token=${text:0:2}; ((++entry_ops)) ;;
+            '|&'*) token='|&'; ((++entry_pipes)) ;;
+            '|'*) token='|'; ((++entry_pipes)) ;;
+            ';'*|'&'*) token=${text:0:1}; ((++entry_ops)) ;;
+            *) if [[ $text =~ $plain ]]; then token=${BASH_REMATCH[0]}; else token=${text:0:1}; fi ;;
+        esac
+        prev=${token: -1} text=${text:${#token}}
+    done
+}
+
+# One pass over distinct validated basenames, not history lines. Integer
+# square roots soften heavy hitters; round cumulative shares to conserve 1000.
+_wrapped_histogram() {
+    local cmd i j hash byte n root next sum=0 cumulative=0 assigned=0
+    local -a buckets=()
+    ai_names=() ai_hits=() ai_total=0 tree_weights=()
+    for ((i=0;i<16;i++)); do buckets[i]=0; done
+    for cmd in "${order[@]}"; do
+        n=${counts[$cmd]}
+        hash=2166136261
+        for ((i=0;i<${#cmd};i++)); do
+            printf -v byte '%d' "'${cmd:i:1}"
+            hash=$(( ((hash ^ byte) * 16777619) & 0xffffffff ))
+        done
+        j=$(( (hash ^ (hash >> 16)) & 15 ))
+        root=$((n*10000)) next=$(((root+1)/2))
+        while ((next<root)); do
+            root=$next next=$(((root+n*10000/root)/2))
+        done
+        ((buckets[j]+=root, sum+=root))
+        case $cmd in
+            claude|codex|gemini|aider|opencode|copilot|cursor-agent|ollama|llm|goose|qwen|kiro-cli|amp|crush|droid|kimi|pi|dsh|sgpt|mods|gptme|openhands|plandex) ;;
+            *) continue ;;
+        esac
+        ((ai_total+=n))
+        for ((i=0;i<3;i++)); do
+            ((n>${ai_hits[i]:-0})) || continue
+            for ((j=2;j>i;j--)); do
+                [[ ${ai_hits[j-1]+set} ]] || continue
+                ai_hits[j]=${ai_hits[j-1]} ai_names[j]=${ai_names[j-1]}
+            done
+            ai_hits[i]=$n ai_names[i]=$cmd
+            break
+        done
+    done
+    for ((i=0;i<16;i++)); do
+        cumulative=$((cumulative+buckets[i]))
+        next=$((sum ? (1000*cumulative+sum/2)/sum : 0))
+        tree_weights[i]=$((next-assigned)) assigned=$next
+    done
+}
+
+# Scores compete against a small evidence floor. Earlier rules win ties;
+# descriptions contain only fixed labels and aggregate, bounded numbers.
+_wrapped_vote() {
+    if (($1>winning)); then
+        winning=$1 persona="The $2" persona_reason=${3:0:38} persona_detail=${4:0:38}
+    fi
+}
+
+_wrapped_persona() {
+    local winning=20 night=0 nav=0 filters=0 hosts=0 services=0 editors=0
+    local packages=0 managers=0 checks=0 past=0 recalls=0 name n i
+    persona='The Terminal Native' persona_reason="$total commands, $unique distinct" persona_detail="$switch_count command switches"
+    if ((entry_total<3)); then
+        persona_detail='Too few entries for a pattern'
+        return 0
+    fi
+    for name in "${order[@]}"; do
+        n=${counts[$name]}
+        case $name in
+            history|fc) ((recalls+=n)) ;;
+            cd|ls|pwd|tree|z|zoxide|lsd|eza|pushd|popd|dirs) ((nav+=n)) ;;
+            awk|sed|cut|sort|uniq|wc|tr|grep|rg|jq|xargs|tee|head|tail) ((filters+=n)) ;;
+            ssh|scp|sftp|rsync|mosh) ((hosts+=n)) ;;
+            docker|podman|kubectl|k3s|systemctl|journalctl|helm|ansible|ansible-playbook|virsh) ((services+=n)) ;;
+            vi|vim|nvim|nano|emacs|helix|hx|tmux|screen|zellij) ((editors+=n)) ;;
+            apt|apt-get|dnf|yum|pacman|yay|paru|zypper|apk|xbps-install|emerge|nix|nixos-rebuild)
+                ((packages+=n, ++managers)) ;;
+        esac
+    done
+    past=$((recalls+old_files+git_logs))
+    checks=$((git_status+git_diff_calls+help_calls))
+    for i in 23 0 1 2 3 4 5; do night=$((night+hours[i])); done
+
+    # Blend rates with supporting behaviors; sparse timestamps never decide it.
+    if ((past>=2)); then
+        _wrapped_vote "$(((100*past+40*(history_search+old_files+git_logs))/total))" Archaeologist \
+            "$recalls history calls, $git_logs Git digs" "$history_search history searches, $old_files by date"
+    fi
+    if ((repeats>=2)); then
+        _wrapped_vote "$((125*repeats/(entry_total-1)+20*streak/total))" Optimist \
+            "$repeats back-to-back repeats" "Longest command streak: $streak"
+    fi
+    if ((nav>=2)); then
+        _wrapped_vote "$(((95*nav+40*(cd_ls+cd_up+pwd_calls))/total))" Cartographer \
+            "$nav navigation commands" "$cd_ls cd-to-ls pairs, $cd_up steps up"
+    fi
+    if ((checks>=2)); then
+        _wrapped_vote "$(((100*checks+30*(git_diff_calls+status_repeat))/total))" Perfectionist \
+            "$git_status status checks, $git_diff_calls diffs" "$help_calls help calls, $status_repeat rechecks"
+    fi
+    if ((dated>=3 && dated*2>=total && night*2>=dated)); then
+        _wrapped_vote "$((95*night/dated+15*dated/total))" 'Night Shift' \
+            "$night of $dated timed calls at night" "23:00-05:59 local; peak $peak:00"
+    fi
+    if ((ai_total>=2 || agent_hits>=3)); then
+        _wrapped_vote "$(((120+8*${#ai_names[@]})*ai_total/total+85*agent_hits/entry_total))" 'Vibe Coder' \
+            "$ai_total AI CLI calls" "$agent_hits automation pattern matches"
+    fi
+    if ((pipeline_total>=2)); then
+        _wrapped_vote "$((100*pipeline_total/entry_total+35*filters/total))" 'Orchestra Conductor' \
+            "$pipeline_total entries with pipes" "$filters filter commands"
+    fi
+    if ((hosts+services>=2)); then
+        _wrapped_vote "$(((100+25*(hosts>0 && services>0))*(hosts+services)/total+10*sudo_total/total))" Homelabber \
+            "$hosts remote access commands" "$services service or container calls"
+    fi
+    if ((managers>=2 || (packages && fetch_calls) || fetch_calls>=3)); then
+        _wrapped_vote "$(((90+25*(managers>=2)+20*(packages && fetch_calls))*(packages+fetch_calls)/total))" 'Distro Hopper' \
+            "$packages package calls, $managers tools" "$fetch_calls system info calls"
+    fi
+    if ((editors>=2)); then
+        _wrapped_vote "$((95*editors/total+15*switch_count/total))" 'Terminal Native' \
+            "$editors editor or multiplexer calls" "$switch_count command switches"
+    fi
+    if ((unique>=5 && singles*2>=unique)); then
+        _wrapped_vote "$((35*singles/unique+35*unique/total))" Collector \
+            "$unique distinct commands" "$singles used just once"
+    fi
+    if ((brief*2>=entry_total && hits[0]*3>=total)); then
+        _wrapped_vote "$((30*brief/entry_total+40*hits[0]/total))" Minimalist \
+            "$brief entries of 12 bytes or less" "Top command: $((100*hits[0]/total))% of calls"
+    fi
+}
+
 # Only validated basenames and aggregate statistics leave the function.
 analyze() {
     local LC_ALL=C line stamp='' date hour day pair run=0 cmd i j best=0
@@ -171,6 +318,9 @@ analyze() {
     # history or count pasted program lines as shell commands.
     local -a input=()
     local pos end stop delimiter part body_lines body_bytes program_lines
+    local entry_bytes entry_lines extra_bytes entry_pipes entry_ops
+    local previous_lines=0 previous_end=0 repeats=0 brief=0 git_logs=0 old_files=0
+    monster_bytes=0 monster_pipes=0 monster_ops=0 monster_lines=0 pipeline_total=0
     local opener="(^|[^<])<<-?[[:blank:]]*['\"]?([a-zA-Z_][a-zA-Z0-9_]*)['\"]?[[:blank:]]*$"
     local code='(^|[^[:alnum:]_])(import|from|def|print|open|assert|read_text|write_text|console|require|const|function|echo|printf|grep|sed|awk|export|set|if|for|while)([^[:alnum:]_]|$)'
     local interpreter='(^|[[:blank:]/])(python[23]?|node|ruby|perl|bash|sh|zsh)([[:blank:]]|$)'
@@ -180,11 +330,12 @@ analyze() {
     local ops family count
     local -A candidates=()
     agent_scripts=0 agent_encoded=0 agent_chains=0 agent_hits=0 agent_share='0%' agent_label=''
-    mapfile -t input
+    local raw_record='' previous_record=''
+    if [[ ${1-} == atuin ]]; then mapfile -d '' -t input; else mapfile -t input; fi
     for ((pos=0;pos<${#input[@]};pos++)); do
         line=${input[pos]%$'\r'}
-        if [[ ${1-} == fish ]]; then
-            # Fish has explicit record boundaries. Never interpret a command
+        if [[ -n ${1-} ]]; then
+            # Imported formats have explicit record boundaries. Never interpret a command
             # beginning with #digits as the next record's timestamp.
             stamp=${line%%$'\t'*}
             [[ $stamp =~ ^[0-9]{1,12}$ ]] || stamp=''
@@ -199,18 +350,32 @@ analyze() {
             printf -v date '%(%Y-%m-%d %u %H)T' "$((10#$stamp))" || date=''
             stamp=''
         fi
+        entry_bytes=${#line} entry_lines=1 extra_bytes=0
         line=${line#"${line%%[![:space:]]*}"}
         [[ -n $line && $line != '#'* ]] || continue
         body_lines=0 body_bytes=0 program_lines=0
-        if [[ ${1-} != fish && $line == *'<<'* && $line =~ $opener ]]; then
+        if [[ ${1-} == atuin ]]; then
+            raw_record=$line
+            if [[ $line == *$'\n'* ]]; then
+                line=${line%%$'\n'*}
+                while IFS= read -r part; do
+                    ((++entry_lines))
+                    body_bytes=$((body_bytes+${#part}+1))
+                    [[ $part =~ $code ]] && ((++program_lines))
+                done <<< "${raw_record#*$'\n'}"
+                body_lines=$((entry_lines-1))
+            fi
+        elif [[ -z ${1-} && $line == *'<<'* && $line =~ $opener ]]; then
             delimiter=${BASH_REMATCH[2]}
             stop=$((pos+513))
             ((stop < ${#input[@]})) || stop=${#input[@]}
             for ((end=pos+1;end<stop;end++)); do
                 part=${input[end]%$'\r'}
+                extra_bytes=$((extra_bytes+1+${#part}))
                 part=${part#"${part%%[!$'\t']*}"}
                 if [[ $part == "$delimiter" || $part == "$delimiter'" || $part == "$delimiter\"" ]]; then
                     body_lines=$((end-pos-1))
+                    entry_lines=$((end-pos+1)) entry_bytes=$((entry_bytes+extra_bytes))
                     pos=$end
                     break
                 fi
@@ -231,6 +396,17 @@ analyze() {
         original=$line
         _wrapped_command || continue
         ((++entry_total))
+        if [[ ${1-} == atuin ]]; then
+            [[ $raw_record == "$previous_record" ]] && ((++repeats))
+            previous_record=$raw_record
+        elif [[ $original == "$previous" ]] && ((entry_lines==previous_lines)); then
+            for ((i=1;i<entry_lines;i++)); do
+                [[ ${input[pos-i+1]} == "${input[previous_end-i+1]}" ]] || break
+            done
+            if ((i==entry_lines)); then ((++repeats)); fi
+        fi
+        previous_lines=$entry_lines previous_end=$pos
+        if ((entry_bytes<=12)); then ((++brief)); fi
 
         # Only count repeated combinations of independent signals. No line
         # qualifies just for being long, using a container, or calling a CLI.
@@ -269,6 +445,17 @@ analyze() {
 
         pipeline=$line
         if [[ $line == *'|'* ]]; then _wrapped_pipeline "$line"; else stages=("$line"); fi
+        entry_pipes=0 entry_ops=0
+        if ((entry_bytes>monster_bytes)) || [[ $line == *'|'* && ${#stages[@]} == 1 ]]; then
+            [[ $original != *['|;&']* ]] || _wrapped_separators "$original"
+        else
+            entry_pipes=$((${#stages[@]}-1))
+        fi
+        if ((entry_pipes)); then ((++pipeline_total)); fi
+        if ((entry_bytes>monster_bytes)); then
+            monster_bytes=$entry_bytes monster_lines=$entry_lines
+            monster_pipes=$entry_pipes monster_ops=$entry_ops
+        fi
         for stage in "${!stages[@]}"; do
             line=${stages[stage]}
             if ((stage)); then
@@ -316,6 +503,7 @@ analyze() {
             case $cmd in
                 git)
                     ((++git_total))
+                    if [[ $args =~ ^[[:blank:]]+(log|reflog|blame|show|bisect)($|[[:blank:]]) ]]; then ((++git_logs)); fi
                     if [[ $args =~ $git_action ]]; then
                         case ${BASH_REMATCH[1]} in
                             status)
@@ -347,6 +535,7 @@ analyze() {
                             *) kind=cd:into ;;
                         esac
                     fi ;;
+                find) [[ $args =~ [[:blank:]]-([amc]time|[amc]min|newer)[[:blank:]] ]] && ((++old_files)) ;;
                 pwd) ((++pwd_calls)) ;;
                 clear) ((++clear_calls)) ;;
                 python3) [[ $prior == python ]] && ((++python_swaps)) ;;
@@ -468,6 +657,8 @@ analyze() {
             fi
         done
     done
+    _wrapped_histogram
+    _wrapped_persona
     return 0
 }
 
@@ -515,6 +706,7 @@ history_format() {
     while IFS= read -r line || [[ -n $line ]]; do
         [[ $line =~ ^[[:space:]]*$ ]] && continue
         [[ $line == '- cmd: '* ]] && { printf 'fish\n'; return; }
+        _wrapped_zsh_header "$line" && { printf 'zsh\n'; return; }
         break
     done
     printf 'bash\n'
@@ -587,13 +779,258 @@ _wrapped_type() {
 }
 
 banner() {
-    _wrapped_type "$1" "$accent"
+    local value=$1
+    if [[ $value =~ ^([0-9]+)(%?)$ && $roll -lt 8 ]]; then
+        value=$((10#${BASH_REMATCH[1]}*(64-(8-roll)*(8-roll))/64))${BASH_REMATCH[2]}
+    fi
+    _wrapped_type "$value" "$accent"
 }
 
 cover() {
-    _wrapped_type "{$brand}" "$accent"
+    if [[ $brand == ATUIN && $width -lt 41 ]]; then
+        _wrapped_type ATUIN "$accent"
+    else
+        _wrapped_type "{$brand}" "$accent"
+    fi
     center "$accent" "$waveform"
     _wrapped_type WRAPPED "$pop"
+}
+
+# Zsh EXTENDED_HISTORY: start time in seconds, elapsed seconds, then command.
+_wrapped_zsh_header() {
+    [[ $1 =~ ^:[[:blank:]]+([0-9]{1,12}):[0-9]+\; ]]
+}
+
+# Use the same timestamp<TAB>command records as fish. A backslash before
+# a physical newline in a saved Zsh entry introduces a continuation line.
+zsh_history() {
+    local LC_ALL=C line stamp continued=0
+    while IFS= read -r line || [[ -n $line ]]; do
+        line=${line%$'\r'}
+        if ((!continued)); then
+            stamp=''
+            if _wrapped_zsh_header "$line"; then
+                stamp=${BASH_REMATCH[1]} line=${line#"${BASH_REMATCH[0]}"}
+            elif [[ $line == '\:'* ]]; then
+                line=${line:1}
+            fi
+            printf '%s\t%s\n' "$stamp" "$line"
+        fi
+        if [[ $line == *'\' ]]; then continued=1; else continued=0; fi
+    done
+}
+
+# Atuin's {time} is a calendar string, not an epoch. Request UTC and count
+# Gregorian days since 1970; analyze then applies the local zone (including DST).
+_wrapped_atuin_records() {
+    local LC_ALL=C row='' y m d h min s prev days stamp seen=0
+    local pattern='^([0-9]{4})-([0-9]{2})-([0-9]{2}) ([0-9]{2}):([0-9]{2}):([0-9]{2})'$'\t'
+    local -a start=(0 0 31 59 90 120 151 181 212 243 273 304 334 365)
+    while IFS= read -r -d '' row; do
+        [[ $row =~ $pattern ]] || return 1
+        y=$((10#${BASH_REMATCH[1]})) m=$((10#${BASH_REMATCH[2]})) d=$((10#${BASH_REMATCH[3]}))
+        h=$((10#${BASH_REMATCH[4]})) min=$((10#${BASH_REMATCH[5]})) s=$((10#${BASH_REMATCH[6]}))
+        local leap=$((y%4==0 && (y%100!=0 || y%400==0)))
+        ((y>=1970 && m>=1 && m<=12 && d>=1 && d<=start[m+1]-start[m]+(m==2 && leap) &&
+          h<24 && min<60 && s<60)) || return 1
+        row=${row:20}
+        [[ -n $row ]] || continue
+        seen=1
+        # Exclude distant years before buffering, but keep both sides of New Year.
+        if [[ -n ${year:-} ]] && ((y!=10#$year && !(m==12 && d==31 && y+1==10#$year) &&
+                                  !(m==1 && d==1 && y-1==10#$year))); then continue; fi
+        prev=$((y-1))
+        days=$((365*(y-1970) + prev/4 - prev/100 + prev/400 - 477 + start[m] + (m>2 && leap) + d-1))
+        stamp=$(((days*24+h)*3600 + min*60 + s))
+        printf '%s\t%s\0' "$stamp" "$row"
+    done
+    # Reject truncated exports as well as an empty database. A valid export
+    # with zero matches for --year is not an excuse to switch sources.
+    ((seen)) && [[ -z $row ]]
+}
+
+_wrapped_load_atuin() {
+    command -v atuin >/dev/null || return 1
+    # Run analyze in this shell and check *all* pipeline stages, even if the
+    # CLI fails after writing some data. Do not copy raw history into a string.
+    local -
+    local restore=0 status=0
+    set +m
+    set -o pipefail
+    shopt -q lastpipe || restore=1
+    shopt -s lastpipe
+    ATUIN_FILTER_MODE=global atuin history list --reverse true --timezone utc --print0 \
+        --format $'{time}\t{command}' </dev/null 2>/dev/null |
+        _wrapped_atuin_records | analyze atuin || status=$?
+    if ((restore)); then shopt -u lastpipe; fi
+    return "$status"
+}
+
+_wrapped_load_shell() {
+    local shell=${SHELL:-bash} format
+    shell=${shell##*/}
+    if [[ $mode != file ]]; then
+        file=${HISTFILE:-}
+        if [[ -z $file ]]; then
+            case $shell in
+                fish) file=${XDG_DATA_HOME:-$HOME/.local/share}/fish/fish_history ;;
+                zsh) file=${ZDOTDIR:-$HOME}/.zsh_history ;;
+                *) file=$HOME/.bash_history ;;
+            esac
+        fi
+    fi
+    [[ -f $file && -r $file ]] || fail 'Cannot read history. Try --file PATH or --demo.'
+    format=$(history_format < "$file")
+    if [[ $format == fish ]]; then
+        source_name=fish brand=FISH
+        analyze fish < <(fish_history < "$file")
+    elif [[ $format == zsh || ${file##*/} == *zsh* || ${file##*/} == .zhistory ||
+            ( $mode != file && $shell == zsh ) ]]; then
+        source_name=Zsh brand=ZSH
+        analyze fish < <(zsh_history < "$file")
+    else
+        source_name=Bash brand=BASH
+        analyze < "$file"
+    fi
+}
+
+load_history() {
+    label=${year:-SAVED HISTORY}
+    case $mode in
+        demo)
+            label="DEMO  /  ${year:-2026}" source_name=Demo brand=BASH
+            analyze < <(demo_history) ;;
+        file|shell) _wrapped_load_shell ;;
+        ''|auto|atuin)
+            if _wrapped_load_atuin; then
+                source_name=Atuin brand=ATUIN
+            elif [[ $mode == atuin ]]; then
+                fail 'Cannot load Atuin history. Check the CLI version and saved entries, or try --shell.'
+            else
+                _wrapped_load_shell
+            fi ;;
+    esac
+}
+
+# Draw a 35 x 9 tree. Each hex digit is a bud fed by one histogram
+# bucket. Use an ASCII stencil so padding works even in the C locale.
+grow_tree() {
+    local -a feed stencil leaves=(' ' '·' '◦' '•' '●')
+    local i x y bud n level row code left right
+    local -a pad=('  ' ' ' '') limb=('-' '--' '---')
+    for ((i=0; i<16; i++)); do
+        # A little spill into adjacent clusters softens sharp peaks.
+        feed[i]=$(( (4*tree_weights[i] + tree_weights[(i+15)%16] + tree_weights[(i+1)%16])/6 ))
+    done
+    left=$(( (feed[15]+feed[0]+feed[1]+35)/145 ))
+    right=$(( (feed[12]+feed[13]+feed[14]+35)/145 ))
+    (( left <= 2 )) || left=2
+    (( right <= 2 )) || right=2
+    stencil=(
+        '         33445566778899'
+        '    12233344555\|/788899aaaab'
+        '  01122\|/334|6 LR 889a\|/bbcdd'
+        "${pad[left]}011\\|/${pad[2-left]}L--R5L---T 9Q---J${pad[2-right]}c\\|/dde"
+        "${pad[left]}ff1 L-${limb[left]}R L---R |Q-JbcQ--${limb[right]}J ee"
+        '  0fff21 L----RLRUJQ---J ddddee'
+        '     f    3   L-T|QJ  c    e'
+        '       0       QJUJ      d'
+        '    ,.   --/---J L--\---  .,'
+    )
+    tree_rows=()
+    for ((y=0; y<9; y++)); do
+        printf -v code '%-35s' "${stencil[y]}"
+        row=
+        for ((x=0; x<35; x++)); do
+            bud=${code:x:1}
+            case $bud in
+                [0-9a-f])
+                    n=$((16#$bud))
+                    # Fixed staggered thresholds: no global seed or redraw
+                    # cascade when a single command enters the histogram.
+                    level=$(( (feed[n] + (x*89 + y*47 + x*y*17 + x*x*13)%143 + 23)/48 ))
+                    if (( y>5 || x<3 || x>30 || (y==0 && (x<12 || x>20)) )); then
+                        level=$((level>2 ? 1+(level>3) : 0))
+                    elif (( y==5 || (y==1 && (x<6 || x>25)) )); then
+                        level=$((level>0 ? level-1 : 0))
+                    fi
+                    (( level <= 4 )) || level=4
+                    row+=${leaves[level]} ;;
+                Q) row+=╭ ;; R) row+=╮ ;; L) row+=╰ ;; J) row+=╯ ;;
+                T) row+=┤ ;; U) row+=├ ;; '|') row+=│ ;; -) row+=─ ;;
+                /) row+=╱ ;; \\) row+=╲ ;; ,) row+=ˎ ;; .) row+=ˏ ;;
+                *) row+=' ' ;;
+            esac
+        done
+        tree_rows[y]=$row
+    done
+}
+
+# Draw the same cells as vector shapes, independent of the viewer's Unicode font.
+svg_tree() {
+    local x y glyph path color r line
+    for y in "${!tree_rows[@]}"; do
+        line=${tree_rows[y]}
+        for ((x=0;x<35;x++)); do
+            glyph=${line:x:1} path='' r=0
+            case $glyph in
+                ' ') continue ;;
+                ·) r=3 color='#329b75' ;; ◦) r=5 color='#6ad6a3' ;;
+                •) r=7 color='#46f99c' ;; ●) r=10 color='#d7ff70' ;;
+                ˎ|ˏ) r=3 color='#ff88d7' ;;
+                ─) path='M-11 0H11' ;; │) path='M0 -16V16' ;;
+                ╲) path='M-11 -16L11 16' ;; ╱) path='M-11 16L11 -16' ;;
+                ╭) path='M0 16Q0 0 11 0' ;; ╮) path='M0 16Q0 0 -11 0' ;;
+                ╰) path='M0 -16Q0 0 11 0' ;; ╯) path='M0 -16Q0 0 -11 0' ;;
+                ┤) path='M0 -16V16M0 0H-11' ;; ├) path='M0 -16V16M0 0H11' ;;
+            esac
+            if ((r)); then
+                printf '<circle cx="%d" cy="%d" r="%d" fill="%s"/>\n' "$((76+x*22))" "$((154+y*32))" "$r" "$color"
+            elif [[ $path ]]; then
+                printf '<path transform="translate(%d %d)" d="%s" stroke="#ffb5d9" stroke-width="5" stroke-linecap="round" fill="none"/>\n' "$((76+x*22))" "$((154+y*32))" "$path"
+            fi
+        done
+    done
+}
+
+# Only fixed labels, numeric metrics and a small public vocabulary leave the TUI.
+share_svg() {
+    local i name y n
+    printf '%s\n' '<svg xmlns="http://www.w3.org/2000/svg" width="900" height="1000" viewBox="0 0 900 1000">' \
+        '<title>Bash Wrapped — terminal tree</title>' '<rect width="900" height="1000" fill="#0c1618"/>' \
+        '<g font-family="DejaVu Sans Mono,monospace" fill="#f2fff9" text-anchor="middle">'
+    printf '<text x="450" y="78" font-weight="bold" font-size="37" fill="#46f99c">{%s} <tspan fill="#ff88d7">WRAPPED</tspan></text>\n' "$brand"
+    svg_tree
+    printf '<text x="450" y="505" font-size="46" font-weight="bold">%s</text>\n' "$persona"
+    printf '<text x="450" y="564" font-size="26" fill="#a1d9c9">%d commands · %d distinct</text>\n' "$total" "$unique"
+    for ((i=0;i<5 && hits[i];i++)); do
+        name=${top[i]} y=$((646+i*54)) n=$((390*hits[i]/hits[0]))
+        case $name in
+            git|gh|cd|ls|pwd|lsd|eza|tree|vi|vim|nvim|nano|emacs|code|cat|bat|less|rg|grep|find|fd|sed|sort|awk|head|tail|wc|echo|printf|clear|man|history|mkdir|mv|cp|rm|touch|curl|wget|ssh|sudo|docker|podman|kubectl|systemctl|apt|pacman|dnf|brew|bash|fish|zsh|atuin|python|python3|pip|node|npm|pnpm|yarn|cargo|go|make|rustc|java|claude|codex|aider|gemini|opencode) ;;
+            *) name='other' ;;
+        esac
+        printf '<text x="86" y="%d" text-anchor="start" font-size="25">0%d  %s</text>\n' "$y" "$((i+1))" "$name"
+        printf '<rect x="308" y="%d" width="390" height="14" rx="7" fill="#203c38"/><rect x="308" y="%d" width="%d" height="14" rx="7" fill="#46f99c"/>\n' "$((y-16))" "$((y-16))" "$((n?n:1))"
+        printf '<text x="814" y="%d" text-anchor="end" font-size="23">%d</text>\n' "$y" "${hits[i]}"
+    done
+    printf '<text x="450" y="945" font-size="20" fill="#ff88d7">%s  ·  github.com/UnusualNick/bash-wrapped</text>\n</g></svg>\n' "$label"
+}
+
+save_card() (
+    umask 077
+    set -C
+    # Switch to Unicode cell indexing for SVG export from the C locale.
+    if [[ ${#block} != 1 ]]; then export LC_ALL=C.UTF-8; fi
+    [[ ${#block} == 1 && ! -e $1 && ! -L $1 ]] || return 1
+    share_svg > "$1"
+)
+
+save_here() {
+    local path=bash-wrapped.svg suffix=1
+    while [[ -e $path || -L $path ]]; do
+        ((++suffix)); path=bash-wrapped-$suffix.svg
+    done
+    if save_card "$path" 2>/dev/null; then notice="Saved ./$path"; else notice='Save failed. Try --svg PATH.'; fi
 }
 
 # Synthetic checks run in a subshell, isolated from normal use.
@@ -1073,6 +1510,63 @@ for value in "${hours[@]}"; do equal "$value" 0; done
 
 year=''
 printf 'foo\r\nfoo' | (analyze; equal "$total $streak ${top[0]}" '2 2 foo')
+
+# Whole records, not the top four stages. Heredoc tabs and internal newlines
+# count towards size, but body text and quoted operators aren't separators.
+fixture=$'  X=1 cat <<-END  \n\tprivate | && ;\n\tEND'
+analyze <<< "$fixture"
+equal "$monster_bytes $monster_lines $monster_pipes $monster_ops" "${#fixture} 3 0 0"
+analyze <<'INPUT'
+echo '||;&&' "a | b" \| 2>&1 |& a | b | c | d | e && f || g; h & i # ; | j
+one; two | three
+one || two
+echo 'a|b'
+INPUT
+equal "$pipeline_total $monster_pipes $monster_ops $monster_lines" '2 5 4 1'
+analyze <<< $'echo \xc3\xa9\ncat <<X\nx'
+equal "$monster_bytes $monster_lines" '7 1'
+analyze <<< $'echo \xc3\xa9'
+equal "$monster_bytes" 7
+analyze <<< $'sudo /bin/claude\ncodex a\nopencode\nclaude b\n/usr/bin/codex\ngemini\ncat x | codex\necho aider'
+equal "$ai_total ${ai_names[*]} ${ai_hits[*]}" '7 codex claude opencode 3 2 1'
+equal "${#tree_weights[@]}" 16
+weights=${tree_weights[*]} sum=0
+for value in "${tree_weights[@]}"; do
+    equal "$((value>=0 && value<=1000))" 1
+    sum=$((sum+value))
+done
+equal "$sum" 1000
+analyze <<< $'echo\ncat\ngemini\nclaude\nclaude\ncodex\ncodex\ncodex\nopencode'
+equal "${tree_weights[*]}" "$weights"
+analyze <<< $'foo\nfoo\nfoo\nfoo\nbar'
+weights=0
+for value in "${tree_weights[@]}"; do
+    if ((value>weights)); then weights=$value; fi
+done
+equal "$weights" 667
+analyze <<< ''
+equal "$ai_total ${#ai_names[@]} ${#ai_hits[@]} $pipeline_total $monster_bytes $monster_lines" '0 0 0 0 0 0'
+equal "${tree_weights[*]}" '0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0'
+equal "$persona" 'The Terminal Native'
+
+check_persona() {
+    analyze <<< "$2"
+    equal "$persona" "The $1"
+    equal "$((${#persona_reason}>0 && ${#persona_reason}<=38 && ${#persona_detail}>0 && ${#persona_detail}<=38))" 1
+}
+export TZ=UTC0
+check_persona Archaeologist $'history | grep foo\ngit log\nfind . -mtime +7'
+check_persona Optimist $'make all\nmake all\nmake all'
+check_persona Cartographer $'cd src\nls\ncd ..\npwd'
+check_persona Perfectionist $'git status\ngit diff\ngit status'
+check_persona 'Night Shift' $'#0\na\n#3600\nb\n#82800\nc'
+check_persona Minimalist $'echo a\necho b\necho c'
+check_persona Collector $'a\nb\nc\nd\ne\nf'
+check_persona 'Orchestra Conductor' $'cat a | sort\ncat b | wc\ncat c | uniq'
+check_persona 'Vibe Coder' $'aider\nclaude\ndsh'
+check_persona Homelabber $'ssh host\ndocker ps\nsudo systemctl status'
+check_persona 'Distro Hopper' $'apt update\npacman -Syu\nfastfetch'
+check_persona 'Terminal Native' $'tmux\nnvim\nscreen'
 # A repeated command structure is evidence of automation, not its author.
 printf -v padding '%0300d' 0
 script="docker exec sample python3 <<'PY'
@@ -1155,26 +1649,126 @@ INPUT
 )
 equal "$entry_total $total $dated $sudo_total $book_last" '6 10 4 1 uniq'
 equal "$(fish_command 'printf \\n')" 'printf \n'
+    # Synthetic profiles only. Isolate the fixture from the caller's tree.
+    (
+        local -a tree_weights tree_rows baseline
+        local i j changes=0 line glyph
+        tree_weights=(62 63 62 63 62 63 62 63 62 63 62 63 62 63 62 63)
+        grow_tree
+        baseline=("${tree_rows[@]}")
+        grow_tree
+        (( ${#tree_rows[@]} == 9 )) || exit 1
+        for ((i=0; i<9; i++)); do
+            [[ ${tree_rows[i]} == "${baseline[i]}" ]] || exit 1
+            # Count only known single-column glyphs, even under LC_ALL=C.
+            line=${tree_rows[i]}
+            for glyph in · ◦ • ● ╭ ╮ ╰ ╯ ┤ ├ │ ─ ╱ ╲ ˎ ˏ; do
+                line=${line//"$glyph"/ }
+            done
+            [[ $line == '                                   ' ]] || exit 1
+        done
+        tree_weights[0]=63 tree_weights[1]=62
+        grow_tree
+        for ((i=0; i<9; i++)); do
+            if [[ ${tree_rows[i]} != "${baseline[i]}" ]]; then
+                changes=$((changes+1))
+            fi
+        done
+        (( changes <= 2 )) || exit 1
+        for j in 0 13; do
+            tree_weights=(0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)
+            tree_weights[j]=1000
+            grow_tree
+            [[ ${tree_rows[4]} != "${baseline[4]}" ]] || exit 1
+        done
+    ) || { printf '%s\n' 'tree self-test failed' >&2; return 1; }
+
+equal "$(history_format <<< $'\n: 172800:12;git status')" zsh
+analyze fish < <(zsh_history <<'INPUT'
+: 0:0;git status
+: 172800:25;ls | sort
+: 1704067200:3;echo private\
+not_a_command
+#1704067200
+plain
+INPUT
+)
+equal "$entry_total $total $dated $git_status $book_last" '4 5 4 1 plain'
+year=1970
+analyze fish < <(printf ': 000032400:1;pwd\r\nplain\n: 1704067200:0;ls\n: 86400:1;clear' | zsh_history)
+equal "$total $dated $days $book_first $book_last" '2 2 2 pwd clear'
+year=''
+# No files or installed CLI: synthetic sources also test partial export failure.
+_wrapped_load_shell() { source_name=Bash brand=BASH; analyze <<< 'fallback'; }
+atuin() {
+    [[ $* == $'history list --reverse true --timezone utc --print0 --format {time}\t{command}' ]] || return 2
+    case $fixture in
+        empty) return 0 ;;
+        broken) printf '2023-02-29 12:00:00\tbad\0'; return ;;
+        truncated) printf '2024-01-01 00:00:00\tbad'; return ;;
+    esac
+    printf '1970-01-01 00:00:00\tone\0002000-02-29 23:59:59\ttwo\nnot_a_command\0'
+    printf '2024-01-01 00:00:00\tthree\0002024-01-01 00:00:01\tthree\0'
+    [[ $fixture != failed ]]
+}
+mode='' fixture=ok
+load_history
+equal "$source_name $brand $total $dated $book_first $book_last $streak" 'Atuin ATUIN 4 4 one three 2'
+year=2000
+load_history
+equal "$total $busiest_date $peak" '1 2000-02-29 23'
+year=2023 TZ=EST5
+load_history
+equal "$total $busiest_date $peak" '2 2023-12-31 19'
+year=2025 TZ=UTC0
+load_history
+equal "$source_name $total" 'Atuin 0'
+year=''
+for fixture in empty failed broken truncated; do
+    load_history
+    equal "$source_name $total $book_first" 'Bash 1 fallback'
+    if (mode=atuin; load_history) 2>/dev/null; then exit 1; else equal "$?" 1; fi
+done
+fixture=ok
+for mode in file shell; do
+    load_history
+    equal "$source_name $total $book_first" 'Bash 1 fallback'
+done
+mode=demo
+load_history
+equal "$source_name $brand" 'Demo BASH'
+# No filenames, arguments or custom names should reach the share card.
+analyze <<< $'private_tool secret_argument\nprivate_tool\ngit status'
+grow_tree
+label='DEMO'
+exported=$(share_svg)
+[[ $exported == *'</svg>' && $exported == *'other'* && $exported == *'git'* &&
+   $exported != *private_tool* && $exported != *secret_argument* ]] || exit 1
+printf '123\techo one\nsecond line\0' | (analyze atuin; equal "$monster_bytes $monster_lines $total" '20 2 1') || exit 1
+
 printf 'PASS: %d checks plus unterminated-line test\n' "$checks"
 )
 
 fail() { printf 'bash-wrapped.sh: %s\n' "$1" >&2; exit 1; }
 usage() {
-    printf '%s\n' 'Usage: bash-wrapped.sh [--demo | --file PATH] [--year YYYY] [--plain]' \
+    printf '%s\n' 'Usage: bash-wrapped.sh [--demo | --file PATH | --shell | --atuin] [--year YYYY] [--plain | --svg PATH]' \
         '  --demo       Play a synthetic history instead of reading yours' \
-        '  --file PATH  Read a Bash or fish history file (format detected automatically)' \
+        '  --file PATH  Read Bash, fish or Zsh history directly' \
+        '  --shell      Bypass Atuin and read the shell history file' \
+        '  --atuin      Require Atuin (default: try Atuin, then shell history)' \
+        '  --svg PATH   Save an SVG without overwriting an existing file' \
         '  --year YYYY  Include only entries timestamped in this local year' \
         '  --plain      Print a text recap instead of the interactive story' \
         '  --self-test  Check the analyzer with synthetic data' \
         '  -h, --help   Show this help' '' \
         'Use arrows or h/l to browse, Space or Enter to advance, q to quit.' \
-        'Jump to cards 1-9 by number or press 0 for the finale.' \
+        '1-9 jump, 0 finale, i explains a card, s saves a local SVG.' \
         'Use a UTF-8 terminal (40x20 or larger). NO_COLOR=1 and NO_MOTION=1 supported.' '' \
         'Counts up to four stages per pipeline. Tracks sudo separately.' \
         'A pipeline is one entry for the automation estimate.' \
         'Automation estimates count repeated patterns, not verified AI authorship.' \
-        'Transitions compare neighboring counted entries, even across sessions.' \
-        'Local dates use Bash #epoch markers or fish timestamps. --year excludes undated entries.' \
+        'Transitions compare neighboring counted commands, even across sessions.' \
+        'Dates use local time. --year excludes undated entries in all formats.' \
         'History is never executed or modified. Review names before sharing:' \
         'multiline input can be mistaken for commands. Counts do not imply success.'
 }
@@ -1200,12 +1794,11 @@ demo_history() {
     printf '%s\n' 'cat notes | grep TODO' 'grep TODO notes | wc -l' 'cat log | grep TODO' 'grep TODO log | wc -l' 'uptime'
 }
 
-brand=BASH file=${HISTFILE:-$HOME/.bash_history} year='' mode='' plain=0
-if [[ -z ${HISTFILE:-} && ${SHELL##*/} == fish ]]; then
-    file=${XDG_DATA_HOME:-$HOME/.local/share}/fish/fish_history
-fi
+brand=BASH file='' year='' mode='' plain=0 svg=''
 while (($#)); do
     case $1 in
+        --shell|--atuin) [[ -z $mode ]] || fail 'Choose one input.'; mode=${1#--} ;;
+        --svg) [[ -n ${2-} ]] || fail 'Expected an SVG path.'; svg=$2; shift ;;
         --demo) [[ -z $mode ]] || fail 'Choose one input.'; mode=demo ;;
         --file) [[ -z $mode && -n ${2-} ]] || fail 'Expected one history path.'; mode=file; file=$2; shift ;;
         --year) [[ ${2-} =~ ^[0-9]{4}$ ]] || fail 'Expected a four-digit year.'; year=$2; shift ;;
@@ -1216,35 +1809,18 @@ while (($#)); do
     esac
     shift
 done
-label=${year:-SAVED HISTORY}
-if [[ $mode == demo ]]; then
-    label="DEMO  /  ${year:-2026}"
-    analyze < <(demo_history)
-else
-    [[ -f $file && -r $file ]] || fail 'Cannot read history. Try --file PATH or --demo.'
-    if [[ $(history_format < "$file") == fish ]]; then
-        brand=FISH
-        analyze fish < <(fish_history < "$file")
-    else
-        analyze < "$file"
-    fi
-fi
+load_history
 if ((!total)); then
     [[ -z $year ]] || fail "No timestamped commands found for $year. Try without --year."
     fail 'No recognizable commands found. Try --demo.'
 fi
+monster_shape="$monster_lines line"; ((monster_lines==1)) || monster_shape+=s
+monster_shape+="  ·  $monster_pipes pipe"; ((monster_pipes==1)) || monster_shape+=s
+monster_lists="$monster_ops list operator"; ((monster_ops==1)) || monster_lists+=s
 entry_label='history entries'
 ((entry_total == 1)) && entry_label='history entry'
 favorite=${top[0]}
 share=$(( (hits[0]*100 + total/2) / total ))
-case $favorite in
-    git|hg|svn|gh) persona='The Archivist' ;;
-    cd|ls|pwd|tree|z|lsd|eza) persona='The Explorer' ;;
-    vi|vim|nvim|nano|emacs|code) persona='The Editor' ;;
-    grep|rg|find|fd|fzf|ag) persona='The Detective' ;;
-    ssh|kubectl|docker|podman|systemctl) persona='The Operator' ;;
-    *) if ((share>=50)); then persona='The Loyalist'; elif ((singles*2>unique)); then persona='The Collector'; else persona='The Mixer'; fi ;;
-esac
 # Share the observation copy between the story and plain text report.
 # Each observation pairs a name with the measured behavior and a tip or joke.
 habits=() shortcuts=() git_notes=() habit_scores=()
@@ -1269,7 +1845,7 @@ note habits "$help_calls" 'By the book' "man, help or --help: $help_calls calls"
 note habits "$history_search" 'Déjà vu' "history piped to grep/rg: $history_search" 'Ctrl+R searches past commands, too.'
 note habits "$git_diff_calls" 'Before and after' "git diff: $git_diff_calls of $git_total Git calls" 'You checked what changed.'
 note habits "$fast_shooter" "Fast Shooter  ·  $typo_label" "Top correction: $typo_target × $typo_target_hits" 'Your fingers got there first.'
-note habits "$vim_escape" 'Escape artist' "Vim quit commands in Bash: $vim_escape" 'You were already out of Vim.'
+note habits "$vim_escape" 'Escape artist' "Vim quits at the prompt: $vim_escape" 'You were already out of Vim.'
 note habits "$python_swap" "Python roulette  × $python_swap" "python → python3: $python_swaps" "pip → pip3: $pip_swaps"
 fetch_tool=fastfetch fetch_max=$fastfetch_calls
 if ((neofetch_calls > fetch_max)); then fetch_tool=neofetch fetch_max=$neofetch_calls; fi
@@ -1317,8 +1893,11 @@ cards=('' cover volume)
 # Keep full explanations and breathing room even at the 40x20 minimum.
 ((${#habits[@]})) && cards+=(habits)
 ((${#shortcuts[@]})) && cards+=(shortcuts)
-((total > 1)) && cards+=(bookends)
-cards+=(persona)
+# Keep one-offs out of the story. Smallest histories still get a finale.
+((monster_bytes>=80 || monster_pipes>=3 || monster_lines>=3)) && cards+=(monster)
+((ai_total>=2)) && cards+=(tools)
+# The first element is a sentinel; reserve the last two slots for the reveal.
+cards=("${cards[@]:0:19}" persona tree)
 pages=$((${#cards[@]}-1))
 ((total > 1)) && switch_pct=$(((switch_count*100+(total-1)/2)/(total-1)))
 ((dated)) && weekend_pct=$(((weekend*100+dated/2)/dated))
@@ -1329,6 +1908,12 @@ if [[ $- == *s* && ! -t 0 && -t 1 && $plain == 0 && ${TERM:-dumb} != dumb ]]; th
     { exec 0</dev/tty; } 2>/dev/null || :
 fi
 block='█'
+grow_tree
+if [[ -n $svg ]]; then
+    save_card "$svg" || fail 'Cannot save SVG. Choose a new writable path and a UTF-8 locale.'
+    printf 'Saved %s\n' "$svg"
+    exit 0
+fi
 if ((plain || ${#block} != 1)) || [[ ! -t 1 || ! -t 0 || ${TERM:-dumb} == dumb ]]; then
     printf '%s WRAPPED  /  %s\n%s commands from %s %s  ·  %s distinct  ·  %s one-offs\n' "$brand" "$label" "$total" "$entry_total" "$entry_label" "$unique" "$singles"
     if ((agent_hits)); then
@@ -1360,7 +1945,12 @@ if ((plain || ${#block} != 1)) || [[ ! -t 1 || ! -t 0 || ${TERM:-dumb} == dumb ]
     show_notes git_notes 'Git habits' plain
     show_notes habits 'Terminal habits' plain
     show_notes shortcuts 'Shell shortcuts' plain
-    printf '\nShell persona: %s\n' "$persona"
+    printf '\nLongest monster: %d bytes · %s · %s\n' "$monster_bytes" "$monster_shape" "$monster_lists"
+    if ((ai_total)); then
+        printf 'AI CLI calls: %d (by command name, not inferred authorship)\n' "$ai_total"
+        for i in "${!ai_names[@]}"; do printf '  %s × %d\n' "${ai_names[i]}" "${ai_hits[i]}"; done
+    fi
+    printf '\nShell persona: %s\n%s · %s\n' "$persona" "$persona_reason" "$persona_detail"
     exit 0
 fi
 
@@ -1408,6 +1998,54 @@ rhythm() {
         center "$pop" "$((unique-singles)) made the encore."
     fi
 }
+# Keep explanations attached to their card, not in a second playlist.
+explain_card() {
+    local text word line=''
+    case $card in
+        cover) text="Source: $source_name. The recap uses saved history, not live shell activity. Missing or truncated entries can change the results. Press s to save a local SVG. Unfamiliar command names become ‘other’." ;;
+        volume) text="We counted $entry_total entries. Up to four pipeline stages count as commands. We look past sudo. Possible AI activity counts entries with recurring script, encoding or long-chain patterns, not AI tool launches. People write these too." ;;
+        favorite|chart) text="Names are ranked by calls, with earlier appearances breaking ties. Different arguments share a name. Percentages use all $total counted commands, including pipeline stages." ;;
+        rhythm|calendar) text="Only the $dated dated commands count. Times use your local zone. Each pipeline stage shares its entry’s time. Weekends are Saturday and Sunday. Missing days may simply be missing history." ;;
+        singles) text="Of $unique distinct names, $singles appeared exactly once. A different set of arguments does not make a new name." ;;
+        duet|switches|repeat) text="We compare neighboring command names in saved order, including pipeline stages and session boundaries. A run ignores arguments. The duet counts only transitions between different names." ;;
+        git) text='Git calls include subcommands. A recheck is two consecutive git status calls. A Friday encore means a push from 17:00 local time on Friday. History cannot confirm success.' ;;
+        dirs) text='We count cd requests, not successful moves. A boomerang is a one-level change followed immediately by a step back up.' ;;
+        sudo) text='Each recognized sudo invocation counts here. A retry means the previous request was repeated with sudo. We cannot tell if the first attempt failed.' ;;
+        pipes) text='A download piped into a shell can run code before you review it. This flags recognizable curl or wget pipelines, not their contents.' ;;
+        habits) text='We show up to three recurring habits, ranked by frequency. Each needs at least three examples. A likely typo is a guess based on a nearby correction.' ;;
+        shortcuts) text='These tips use repeated command patterns. They are suggestions, not automatic replacements. Flags, filenames and shell settings can change their meaning.' ;;
+        monster) text='The largest recognized entry is measured in bytes, not screen characters. We count pipes and list operators on its first line, even past the four-stage ranking limit. No command text is shown.' ;;
+        tools) text='We match known AI tool names, not prompts or model requests. A launch can be a help check or another tool with the same name. The automation estimate is separate.' ;;
+        persona) text="Twelve playful profiles compete on command mix, repeats, timing and other habits. Your clues: $persona_reason. $persona_detail. Terminal Native is also the fallback for sparse evidence." ;;
+        tree) text='Each command name feeds one of 16 clusters. Square roots soften the effect of frequent commands. Small shifts usually change only a few leaves. Press s to save this tree with your stats, locally.' ;;
+    esac
+    center "$accent" 'HOW WE COUNTED'; blank
+    local -a words
+    read -r -a words <<< "$text"
+    for word in "${words[@]}"; do
+        if ((${#line}+1+${#word}>width)); then center "$ink" "$line"; line=''; fi
+        line+=${line:+ }$word
+    done
+    center "$ink" "$line"; blank; center "$pop" 'i  ·  back to your story'
+}
+
+show_tree() {
+    local line leaf shade padded
+    center "$pop" "$persona"; blank
+    for line in "${tree_rows[@]}"; do
+        printf -v padded '%*s' "$(((width-35)/2))" ''
+        if [[ -z ${NO_COLOR:-} ]]; then
+            for leaf in · ◦ • ●; do
+                case $leaf in ·) shade=29 ;; ◦) shade=115 ;; •) shade=84 ;; ●) shade=191 ;; esac
+                line=${line//"$leaf"/$'\e['38;5;${shade}m$leaf$pop}
+            done
+        fi
+        rows+=("$pop$padded$line")
+    done
+    blank; center "$ink" "$total commands  ·  $unique distinct"
+    center "$accent" 's  save your tree   ↻  space replay'
+}
+
 story() {
     local short first
     case $card in
@@ -1465,17 +2103,24 @@ story() {
            center "$pop" 'curl/wget → bash/sh'; blank
            center "$ink" 'A pipe is not a code review.'
            center "$ink" 'Read scripts before running them.' ;;
-        bookends) center "$ink" 'First in your saved mix'; blank; banner "$book_first"; blank
-           center "$ink" 'Last in the mix'; center "$pop" "$book_last"; blank
-           if [[ $book_first == "$book_last" ]]; then center "$accent" 'You came full circle.'; fi ;;
+        monster) center "$ink" 'Your longest monster'; blank; banner "$monster_bytes"; blank
+           center "$pop" "bytes in one saved entry"
+           center "$ink" "$monster_shape"
+           center "$ink" "$monster_lists"; blank
+           center "$accent" 'The command itself stays hidden.' ;;
+        tools) center "$ink" 'Your AI tool rotation'; blank; banner "$ai_total"; blank
+           center "$ink" 'calls to known AI command names'; blank
+           for i in "${!ai_names[@]}"; do center "$pop" "${ai_names[i]}  ×  ${ai_hits[i]}"; done
+           blank; center "$ink" 'Launches, not prompts.' ;;
         repeat) center "$ink" 'Longest run on repeat'; blank; banner "$streak"; blank
            shorten "$streak_cmd" 23; center "$pop" "$short  ×  $streak"
            blank; center "$ink" 'Same command, back to back.' ;;
         persona) center "$ink" 'YOUR SHELL PERSONA'; blank
-           banner "${persona#The }"; blank; center "$pop" "$persona"; blank
-           shorten "$favorite" 16; center "$ink" "#1  $short  /  ${hits[0]} plays"
-           center "$ink" "$total commands  ·  $unique distinct"; blank
-           center "$accent" '↻  Space to play it again' ;;
+           center "$pop" "$persona"; blank
+           center "$ink" "$persona_reason"
+           center "$ink" "$persona_detail"; blank
+           center "$accent" 'Next: your history in bloom.' ;;
+        tree) show_tree ;;
     esac
 }
 # Background, foreground, display type and highlight (xterm palette).
@@ -1493,8 +2138,8 @@ render() {
         shortcuts) theme=4 ;;
         repeat|singles|sudo) theme=6 ;;
         calendar|switches) theme=2 ;;
-        git|bookends|pipes) theme=3 ;;
-        persona) theme=7 ;;
+        git|monster|pipes) theme=3 ;;
+        persona|tree|tools) theme=7 ;;
     esac
     read -r bg fg a b <<< "${palettes[theme]}"
     printf -v ink '\e[0;48;5;%s;38;5;%sm' "$bg" "$fg"
@@ -1508,18 +2153,19 @@ render() {
     local played='━━━ ' remaining='··· '
     if ((4*pages-1>width)); then played='━━ '; remaining='·· '; fi
     if ((3*pages-1>width)); then played='━ '; remaining='· '; fi
+    if ((2*pages-1>width)); then played='━'; remaining='·'; fi
     for ((i=1;i<=pages;i++)); do
         if ((i<=page)); then progress+=$played; else progress+=$remaining; fi
     done
     center "$accent" "${progress% }"
     center "$ink" "$brand WRAPPED · $label · $page/$pages"
     printf -v frame '%s\e[2J\e[2;%dH%s\e[3;%dH%s%s' "$ink" "$left" "${rows[0]}" "$left" "$ink" "${rows[1]}"
-    rows=(); story
+    rows=(); if ((info)); then explain_card; else story; fi
     y=$(((height-${#rows[@]})/2+2))
-    if ((page==1)) && [[ -z ${NO_MOTION:-} ]]; then
+    if ((page==1 && !info)) && [[ -z ${NO_MOTION:-} ]]; then
         printf -v pulse '\e[%d;%dH%s%s' "$((y+5))" "$((left+(width-${#waveform})/2))" "$ink" "$accent"
     fi
-    nav='← back    space / → next    q quit'
+    nav=${notice:-'← → browse   i info   s save   q quit'}
     for i in "${rows[@]}"; do frame+=$'\e['"$y;${left}H$ink$i"; ((y++)); done
     rows=(); center "$ink" "$nav"
     printf '%s\e[%d;%dH%s\e[0m' "$frame" "$((height-1))" "$left" "${rows[0]}"
@@ -1531,15 +2177,18 @@ trap 'dirty=1' WINCH
 shopt -s checkwinsize
 printf '\e[?1049h\e[?25l'
 waveform='▁▂▄▆█▆▃▁▃▅▇█▅▃▂▄▆██▆▄▂▃▅█▇▅▃▁▃▆█▆▄▂▁'
-page=1 dirty=1
+page=1 dirty=1 info=0 roll=8 notice='' pulse=''
 while :; do
     if ((dirty)); then
         dirty=0
-        (:) # Bash refreshes LINES and COLUMNS after a child exits.
+        ((roll==8 || !roll)) && (:) # Bash refreshes LINES and COLUMNS after a child exits.
         render
     fi
-    IFS= read -rsn1 -t 0.2 key || {
+    delay=0.2
+    ((roll<8)) && delay=0.035
+    IFS= read -rsn1 -t "$delay" key || {
         (($?>128)) || break
+        if ((roll<8)); then ((++roll)); dirty=1; continue; fi
         if [[ -n $pulse && $dirty == 0 ]]; then
             waveform=${waveform:1}${waveform:0:1}
             printf '%s%s\e[0m' "$pulse" "$waveform"
@@ -1549,7 +2198,10 @@ while :; do
     if [[ $key == $'\e' ]]; then
         IFS= read -rsn2 -t 0.1 key || break
     fi
+    notice=''
     case $key in
+        i|I) info=$((1-info)); dirty=1 roll=8; continue ;;
+        s|S) save_here; dirty=1 roll=8; continue ;;
         q|Q) break ;;
         ' '|''|l|n|'[C'|'[B'|OC|OB) page=$((page%pages+1)) ;;
         h|p|'[D'|'[A'|OD|OA) page=$(((page+pages-2)%pages+1)) ;;
@@ -1557,7 +2209,12 @@ while :; do
         0) page=$pages ;;
         *) continue ;;
     esac
-    dirty=1
+    info=0 dirty=1 roll=8
+    if [[ -z ${NO_MOTION:-} ]]; then
+        case ${cards[page]} in
+            volume|singles|duet|switches|calendar|git|dirs|sudo|pipes|monster|tools|repeat) roll=0 ;;
+        esac
+    fi
 done
 exit 0
 }

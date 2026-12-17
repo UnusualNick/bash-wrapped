@@ -1,12 +1,12 @@
 # Bash Wrapped
 
 [![Bash 4.4 or newer](https://img.shields.io/badge/Bash-4.4%2B-5fff87?style=flat-square&logo=gnubash&logoColor=white&labelColor=212121)](https://www.gnu.org/software/bash/)
-[![History formats: Bash and fish](https://img.shields.io/badge/history-Bash_%2B_fish-87d7ff?style=flat-square&labelColor=212121)](#choose-your-history)
+[![History: Bash, fish, Zsh and Atuin](https://img.shields.io/badge/history-Bash_%C2%B7_fish_%C2%B7_Zsh_%C2%B7_Atuin-87d7ff?style=flat-square&labelColor=212121)](#choose-your-history)
 [![GitHub stars](https://img.shields.io/github/stars/UnusualNick/bash-wrapped?style=flat-square&logo=github&color=ffff87&labelColor=212121)](https://github.com/UnusualNick/bash-wrapped/stargazers)
 [![GitHub contributors](https://img.shields.io/github/contributors/UnusualNick/bash-wrapped?style=flat-square&color=ff87ff&labelColor=212121)](#contributors)
 [![WTFPL v2](https://img.shields.io/badge/license-WTFPL_v2-5fff87?style=flat-square&labelColor=212121)](LICENSE)
 
-What do you usually run right after `cd`? How many times did you check `git status`? Bash Wrapped turns your saved Bash or fish history into a Spotify Wrapped–style recap in your terminal.
+What do you usually run right after `cd`? How many times did you check `git status`? Bash Wrapped turns your saved shell history into a Spotify Wrapped–style recap in your terminal.
 
 <p align="center">
   <img src="docs/cover.png" width="720" alt="Bash Wrapped demo cover with green curly braces around BASH above pink WRAPPED lettering">
@@ -23,7 +23,9 @@ cd bash-wrapped
 ./bash-wrapped.sh          # your saved history
 ```
 
-Press **Space** or **Enter** to advance, **← / →** or **h / l** to browse, and **q** to quit. **1–9** jump to a card and **0** skips to the finale.
+Press **Space** or **Enter** to advance, **← / →** or **h / l** to browse, and **q** to quit. **1–9** jump to a card and **0** skips to the finale. Press **i** to see how a card was calculated, then **i** again to go back.
+
+Press **s** on any card to save a shareable SVG in the current directory. The first is `bash-wrapped.svg`, then `bash-wrapped-2.svg`, and so on. The image includes your stats and a tree grown from your command mix. Small changes in history usually change just a few leaves. Names outside a short list of common commands appear as `other`. Nothing is posted online.
 
 ### Run without cloning
 
@@ -48,16 +50,24 @@ These screenshots use `--demo`. Your cards depend on what’s in your history.
 
 ## Choose your history
 
+If `atuin` is on your `PATH`, Bash Wrapped tries its local history first. A large database can take a while. If the export fails or is empty, the script falls back to your shell history. It never combines the two sources. `--demo` and `--file` skip Atuin entirely.
+
 ```bash
+./bash-wrapped.sh --shell              # skip Atuin
+./bash-wrapped.sh --atuin              # require Atuin, no fallback
+./bash-wrapped.sh --file ~/.zsh_history
 ./bash-wrapped.sh --file "$HISTFILE"   # use your current shell's history path
 ./bash-wrapped.sh --file ~/.local/share/fish/fish_history # fish history
 ./bash-wrapped.sh --year 2026          # timestamped entries in that local year
 ./bash-wrapped.sh --plain > recap.txt  # save a text report
+./bash-wrapped.sh --svg recap.svg      # save a new share card
 ```
 
-By default, Bash Wrapped reads the exported `HISTFILE`, or uses fish's history under `${XDG_DATA_HOME:-~/.local/share}/fish/fish_history` when `SHELL` points to fish, and otherwise falls back to `~/.bash_history`. If you started fish from another shell or set a custom `fish_history` session name, pass its history path with `--file`; custom names are stored as `${XDG_DATA_HOME:-~/.local/share}/fish/<name>_history`. History format is detected from the first nonempty line. If recent commands are missing, run `history -a` in Bash or `history save` in fish before starting the recap. The year filter uses Bash's `#epoch` lines or fish timestamps and excludes undated entries.
+For shell files, an exported `HISTFILE` takes priority. Otherwise `SHELL` selects `~/.bash_history`, `${ZDOTDIR:-$HOME}/.zsh_history` or `${XDG_DATA_HOME:-$HOME/.local/share}/fish/fish_history`. Use `--file` for a custom path. If recent commands are missing, try `history -a` in Bash or `history save` in fish.
 
-Set `NO_MOTION=1` to freeze the cover waveform or `NO_COLOR=1` for monochrome. Piping or redirecting output automatically selects the plain report. Run `./bash-wrapped.sh --self-test` to check the analyzer with synthetic data.
+`--year` uses local time and skips undated entries. It works with Bash `#epoch` markers, Zsh extended history, fish timestamps and Atuin. A year with no matches won’t trigger a switch to another source.
+
+Set `NO_MOTION=1` to disable rolling numbers and the cover waveform or `NO_COLOR=1` for monochrome. Piping or redirecting output automatically selects the plain report. Run `./bash-wrapped.sh --self-test` to check the analyzer with synthetic data.
 
 ## What gets counted?
 
@@ -67,7 +77,7 @@ Bash Wrapped reads history locally. It never executes, modifies or uploads your 
 - `sudo apt update` adds one command: `apt`. The use of `sudo` is tracked separately.
 - A pipeline still counts as **one history entry** for the automation estimate. That estimate measures patterns, not who wrote the commands.
 
-For Bash, the parser groups simple, complete here-documents. For fish, it reads the first line of each saved command and ignores path metadata. Both formats skip long standalone encoded fragments. Transitions follow counted commands in file order, even across sessions.
+For Bash, the parser groups simple, complete here-documents. For fish, Zsh and Atuin, rankings use the first line of each saved command. The longest entry includes multiline Atuin text and grouped Bash here-documents. All formats skip long standalone encoded fragments. Transitions follow counted commands in file order, even across sessions.
 
 The report shows command names rather than full command lines. **Review it before sharing:** private script names can appear, and the parser can mistake lines from pasted or multiline input for commands.
 
